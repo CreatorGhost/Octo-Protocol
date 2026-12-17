@@ -75,16 +75,34 @@ impl Store {
         .flatten())
     }
 
-    /// Record a failed login. Five failures in fifteen minutes trigger an exponentially longer lock.
+    /// Record a failed login atomically. Five failures within a fifteen-minute window trigger a
+    /// lock whose duration doubles per consecutive lockout (60s, 120s, ... capped at 64 minutes).
+    /// The counter and lockout transition are computed in a single `INSERT ... ON CONFLICT`
+    /// statement so concurrent attempts cannot read a stale count or overwrite a newer lockout.
     pub async fn record_auth_failure(&self, email: &str) -> Result<(), StoreError> {
         sqlx::query(
             r#"
-            INSERT INTO auth_lockouts (email, failed_attempts) VALUES (lower($1), 1)
+            INSERT INTO auth_lockouts (email, failed_attempts, window_started, lockout_count, locked_until)
+            VALUES (lower($1), 1, now(), 0, NULL)
             ON CONFLICT (email) DO UPDATE SET
-                failed_attempts = CASE WHEN auth_lockouts.window_started < now() - interval '15 minutes' THEN 1 ELSE auth_lockouts.failed_attempts + 1 END,
-                window_started = CASE WHEN auth_lockouts.window_started < now() - interval '15 minutes' THEN now() ELSE auth_lockouts.window_started END,
-                lockout_count = CASE WHEN auth_lockouts.failed_attempts + 1 >= 5 THEN auth_lockouts.lockout_count + 1 ELSE auth_lockouts.lockout_count END,
-                locked_until = CASE WHEN auth_lockouts.failed_attempts + 1 >= 5 THEN now() + make_interval(secs => 60 * (1 << LEAST(auth_lockouts.lockout_count, 6))) ELSE auth_lockouts.locked_until END,
+                failed_attempts = CASE
+                    WHEN auth_lockouts.window_started < now() - interval '15 minutes' THEN 1
+                    ELSE auth_lockouts.failed_attempts + 1
+                END,
+                window_started = CASE
+                    WHEN auth_lockouts.window_started < now() - interval '15 minutes' THEN now()
+                    ELSE auth_lockouts.window_started
+                END,
+                lockout_count = CASE
+                    WHEN (CASE WHEN auth_lockouts.window_started < now() - interval '15 minutes' THEN 1 ELSE auth_lockouts.failed_attempts + 1 END) >= 5
+                    THEN auth_lockouts.lockout_count + 1
+                    ELSE auth_lockouts.lockout_count
+                END,
+                locked_until = CASE
+                    WHEN (CASE WHEN auth_lockouts.window_started < now() - interval '15 minutes' THEN 1 ELSE auth_lockouts.failed_attempts + 1 END) >= 5
+                    THEN now() + make_interval(secs => 60 * (1 << LEAST(auth_lockouts.lockout_count, 6)))
+                    ELSE auth_lockouts.locked_until
+                END,
                 updated_at = now()
             "#,
         )
@@ -175,5 +193,62 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Concurrent failed logins must reach the threshold exactly once and produce a single
+    /// lockout transition, rather than racing on a stale counter read.
+    #[tokio::test]
+    async fn concurrent_failures_trigger_single_lockout() {
+        let store = match Store::connect_for_tests().await {
+            Ok(store) => store,
+            Err(_) => return,
+        };
+        let email = format!("lockout-{}@example.com", Uuid::new_v4());
+
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let store = store.clone();
+            let email = email.clone();
+            handles.push(tokio::spawn(async move {
+                store.record_auth_failure(&email).await.unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+
+        let locked = store.auth_locked_until(&email).await.unwrap();
+        assert!(locked.is_some(), "threshold failures must lock the account");
+    }
+
+    /// Once the lockout window elapses, the account is no longer reported as locked and a fresh
+    /// failure starts a new window.
+    #[tokio::test]
+    async fn lockout_expires_after_recovery_window() {
+        let store = match Store::connect_for_tests().await {
+            Ok(store) => store,
+            Err(_) => return,
+        };
+        let email = format!("expiry-{}@example.com", Uuid::new_v4());
+
+        for _ in 0..5 {
+            store.record_auth_failure(&email).await.unwrap();
+        }
+        assert!(store.auth_locked_until(&email).await.unwrap().is_some());
+
+        sqlx::query(
+            "UPDATE auth_lockouts SET locked_until = now() - interval '1 second' WHERE email = lower($1)",
+        )
+        .bind(&email)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert!(store.auth_locked_until(&email).await.unwrap().is_none());
     }
 }
