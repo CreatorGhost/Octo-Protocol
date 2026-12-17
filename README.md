@@ -368,3 +368,6 @@ MIT — see [LICENSE](LICENSE).
 
 <!-- handsoff-issue-649 -->
 - #649: fix(webhooks): Tolerate a poisoned attempt-outcome mutex in the delivery retry closure
+
+<!-- handsoff-issue-748 -->
+- #748: fix(api): Fix swallowed store failures in the wallet transaction history handler
