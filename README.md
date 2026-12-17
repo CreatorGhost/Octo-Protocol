@@ -371,3 +371,6 @@ MIT — see [LICENSE](LICENSE).
 
 <!-- handsoff-issue-748 -->
 - #748: fix(api): Fix swallowed store failures in the wallet transaction history handler
+
+<!-- handsoff-issue-749 -->
+- #749: fix(auth): Enforce session expiry at the exact expiration boundary
