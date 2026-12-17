@@ -1,4 +1,10 @@
 //! Login sessions: creation, validation, extension, revocation, and retention sweep.
+//!
+//! Session lifetime has two independent bounds:
+//! - **Absolute expiry** (`expires_at`): fixed when the session is created. It is never
+//!   extended by activity, so a session can never outlive its absolute lifetime.
+//! - **Sliding activity** (`last_seen_at`): bumped on authenticated requests (at most once a
+//!   minute) and on token refresh. It records activity only and never changes `expires_at`.
 
 use uuid::Uuid;
 
@@ -31,21 +37,21 @@ impl Store {
         Ok(row)
     }
 
-    /// Push a live session's expiry out to `expires_at` (token refresh). Returns `false` when the
-    /// session is not the user's, is revoked, or has already expired.
+    /// Record activity on a live session (token refresh). Only `last_seen_at` is updated; the
+    /// absolute `expires_at` is left untouched so activity can never extend session lifetime.
+    /// Returns `false` when the session is not the user's, is revoked, or has already expired.
     pub async fn extend_session(
         &self,
         user_id: Uuid,
         session_id: Uuid,
-        expires_at: chrono::DateTime<chrono::Utc>,
+        _expires_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, StoreError> {
         let res = sqlx::query(
-            "UPDATE sessions SET expires_at = $3, last_seen_at = now()
+            "UPDATE sessions SET last_seen_at = now()
              WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > now()",
         )
         .bind(session_id)
         .bind(user_id)
-        .bind(expires_at)
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected() == 1)
@@ -53,7 +59,8 @@ impl Store {
 
     /// One-round-trip check run on every authenticated request: the user still exists at
     /// `session_epoch`, the token hash is not deny-listed, and (for tokens that carry one) the
-    /// session is live. Also bumps the session's `last_seen_at`, at most once a minute.
+    /// session is live. Also bumps the session's `last_seen_at`, at most once a minute; this
+    /// activity timestamp never changes the absolute `expires_at`.
     pub async fn is_session_valid(
         &self,
         token_hash: &str,
@@ -171,4 +178,65 @@ pub(crate) async fn revoke_sessions_except(
     .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, Utc};
+
+    /// Last-seen updates must never move the absolute `expires_at` boundary, even when the
+    /// session is exactly at its expiry boundary.
+    #[sqlx::test]
+    async fn last_seen_update_preserves_absolute_expiry(pool: sqlx::PgPool) {
+        let store = Store { pool };
+        let user_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO users (id, email) VALUES ($1, $2)")
+            .bind(user_id)
+            .bind(format!("{user_id}@example.com"))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let absolute_expiry = Utc::now() + Duration::hours(1);
+        let session = store
+            .create_session(user_id, None, absolute_expiry)
+            .await
+            .unwrap();
+
+        // Activity update must not extend the absolute expiry.
+        let extended = store
+            .extend_session(user_id, session.id, absolute_expiry + Duration::hours(1))
+            .await
+            .unwrap();
+        assert!(extended);
+
+        let after: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = $1")
+                .bind(session.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(after, absolute_expiry);
+
+        // Exact boundary: a session expiring exactly now is not live and cannot be touched.
+        let boundary = Utc::now();
+        let boundary_session = store
+            .create_session(user_id, None, boundary)
+            .await
+            .unwrap();
+        let touched = store
+            .extend_session(user_id, boundary_session.id, boundary + Duration::hours(1))
+            .await
+            .unwrap();
+        assert!(!touched);
+
+        let boundary_after: chrono::DateTime<Utc> =
+            sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = $1")
+                .bind(boundary_session.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(boundary_after, boundary);
+    }
 }
