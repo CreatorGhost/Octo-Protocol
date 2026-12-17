@@ -30,4 +30,12 @@ script:post-response {
 docs {
   Generates a dedicated deposit address (muxed M... plus a G...+memo fallback) instantly,
   off-chain. Both forms credit the same master wallet — there's nothing to sweep.
+
+  Idempotency: allocation is keyed by the (wallet, customer_ref) pair. Repeating the
+  same request — including retries after a lost client response — returns the existing
+  allocation with the same derived address instead of consuming a new derived id.
+  Concurrent retries that race are mapped to the existing allocation, so customer
+  attribution and key derivation never change. A different customer_ref for the same
+  wallet allocates a distinct address; reusing a customer_ref with a different wallet
+  is a separate allocation.
 }
