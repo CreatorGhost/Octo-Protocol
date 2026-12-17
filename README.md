@@ -371,3 +371,6 @@ MIT — see [LICENSE](LICENSE).
 
 <!-- handsoff-issue-770 -->
 - #770: fix(wallets): Make wallet ownership checks consistent across nested routes
+
+<!-- handsoff-issue-771 -->
+- #771: fix(wallets): Reject archive transitions for wallets with active financial activity
