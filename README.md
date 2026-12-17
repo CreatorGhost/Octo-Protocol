@@ -368,3 +368,6 @@ MIT — see [LICENSE](LICENSE).
 
 <!-- handsoff-issue-649 -->
 - #649: fix(webhooks): Tolerate a poisoned attempt-outcome mutex in the delivery retry closure
+
+<!-- handsoff-issue-776 -->
+- #776: fix(audit): Prevent audit-chain key rotation from accepting mixed-key links
