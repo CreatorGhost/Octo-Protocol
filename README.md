@@ -371,3 +371,6 @@ MIT — see [LICENSE](LICENSE).
 
 <!-- handsoff-issue-753 -->
 - #753: fix(auth): Invalidate outstanding password-reset codes after password changes
+
+<!-- handsoff-issue-754 -->
+- #754: fix(auth): Make refresh-token rotation atomic under concurrent requests
