@@ -8,8 +8,11 @@ use axum::Router;
 use octo_resilience::RetryPolicy;
 use octo_store::{NewWallet, Store, WebhookDelivery};
 use octo_webhooks::{Event, WebhookSender, RESPONSE_SNIPPET_MAX_BYTES};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Once};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 static LOAD_ENV: Once = Once::new();
@@ -205,4 +208,109 @@ async fn dispatch_never_stores_an_echoed_secret_in_the_snippet() {
     h.sender.dispatch(h.wallet_id, &event()).await;
     let snippet = only_delivery(&h).await.response_body_snippet.unwrap();
     assert!(!snippet.contains("dispatch-secret"));
+}
+
+/// A raw TCP endpoint that accepts every connection and never completes the exchange.
+///
+/// With `send_headers`, it first answers `200` with a promised body it never finishes (a slow
+/// body); otherwise it reads the request and goes silent (a slow connect/response).
+async fn stalling_endpoint(send_headers: bool) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if send_headers {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc")
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Like [`harness`], but against `addr` with a custom total delivery deadline.
+async fn stalled_harness(addr: SocketAddr, deadline: Duration) -> Option<Harness> {
+    let url = database_url()?;
+    std::env::set_var("OCTO_ALLOW_LOCAL_WEBHOOKS", "1");
+    let store = Store::connect(&url).await.expect("connect");
+    store.migrate().await.expect("migrate");
+    let wallet = store
+        .create_wallet(NewWallet {
+            network: "testnet",
+            stellar_account_g: &format!("GWEBHOOKDEADLINE-{}", Uuid::new_v4().simple()),
+            sealed_ciphertext: b"ct",
+            sealed_nonce: b"n",
+            sealed_salt: b"s",
+            sealed_scheme: 1,
+            label: None,
+            user_id: None,
+            description: None,
+        })
+        .await
+        .unwrap();
+    let ep = store
+        .create_webhook_endpoint(wallet.id, &format!("http://{addr}/hook"), "dispatch-secret")
+        .await
+        .unwrap();
+    let sender = WebhookSender::new(store.clone())
+        .with_delivery_timeout(deadline)
+        .with_retry_policy(RetryPolicy {
+            max_attempts: 3,
+            base_delay_ms: 10,
+            max_delay_ms: 20,
+            ..RetryPolicy::default()
+        });
+    Some(Harness {
+        store,
+        sender,
+        wallet_id: wallet.id,
+        endpoint_id: ep.id,
+        hits: Arc::new(AtomicU32::new(0)),
+    })
+}
+
+#[tokio::test]
+async fn one_total_deadline_bounds_retries_against_a_silent_endpoint() {
+    let addr = stalling_endpoint(false).await;
+    let Some(h) = stalled_harness(addr, Duration::from_millis(400)).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    // Three per-request timeouts would take ~30s; the single deadline must cap it well below.
+    let started = Instant::now();
+    h.sender.dispatch(h.wallet_id, &event()).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "deadline not applied"
+    );
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "failed");
+    assert_eq!(d.response_code, None);
+}
+
+#[tokio::test]
+async fn one_total_deadline_bounds_a_slow_response_body() {
+    let addr = stalling_endpoint(true).await;
+    let Some(h) = stalled_harness(addr, Duration::from_millis(400)).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let started = Instant::now();
+    h.sender.dispatch(h.wallet_id, &event()).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "body read not bounded"
+    );
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "failed");
+    assert!(d.attempts >= 1);
 }
