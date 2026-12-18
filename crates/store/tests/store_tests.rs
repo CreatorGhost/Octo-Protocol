@@ -1653,6 +1653,31 @@ async fn idempotency_key_claims_replays_and_rejects_mismatches() {
     );
 }
 
+#[tokio::test]
+async fn idempotency_key_purged_after_expiry_is_claimable_again() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
+
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
+        .bind(wallet_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    // The sweeper removes the expired row; a valid retry must claim it rather than fail.
+    store.purge_expired_idempotency_keys().await.unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+}
+
 // ---------------------------------------------------------------------------
 // #491 — Concurrent deposit insert dedup across pool connections
 // ---------------------------------------------------------------------------
