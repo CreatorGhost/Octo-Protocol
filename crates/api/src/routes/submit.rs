@@ -9,6 +9,7 @@ use crate::auth::{authorize_wallet, authorize_wallet_scope, require_login};
 use crate::error::{internal, ApiError, ApiResult, Envelope};
 use crate::horizon::SubmitResult;
 use crate::json::parse_optional;
+use crate::routes::payment_links::idempotency_key;
 use crate::signing_policy::MIN_BASE_FEE_STROOPS;
 use crate::state::AppState;
 use crate::submit_validation::validate_signed_xdr;
@@ -16,8 +17,11 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use octo_store::IdempotencyClaim;
 use octo_wallet_core::compute_inner_tx_hash;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::future::Future;
 use uuid::Uuid;
 
 /// Withdrawal-OTP TTL. Matches the signup OTP's 10-minute window.
@@ -35,7 +39,7 @@ pub struct SubmitSignedRequest {
     pub transaction_xdr: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SubmitSignedResponse {
     pub status: String,
     pub stellar_tx_hash: Option<String>,
@@ -259,14 +263,73 @@ pub async fn relay_signed_transaction(
 
     Ok(RelayOutcome {
         response: SubmitSignedResponse {
-            status: status.to_string(),
-            stellar_tx_hash: hash,
+            status: outcome.status().to_string(),
+            stellar_tx_hash: Some(hash),
             detail,
         },
         destination: payment.as_ref().map(|p| p.destination.clone()),
         amount_stroops: payment.as_ref().map(|p| p.amount_stroops),
         asset_code: payment.as_ref().map(|p| p.asset_code.clone()),
     })
+}
+
+/// Idempotency scope for signed submissions; keys are namespaced per wallet and scope.
+const SUBMIT_IDEMPOTENCY_SCOPE: &str = "withdrawal.submit";
+
+/// Run a signed submission at most once per `Idempotency-Key` (#785).
+///
+/// Without the header `run` executes as-is. With it, the key is fingerprinted to the exact signed
+/// bytes: a retry replays the stored response, a reused key with another transaction is `409`, and
+/// a concurrent duplicate is `409`. `run` must only return `Err` before anything reached Horizon,
+/// since that is the only case where the key is released for a retry.
+async fn run_idempotent_submission<F>(
+    state: &AppState,
+    wallet_id: Uuid,
+    headers: &HeaderMap,
+    signed_xdr: &str,
+    run: F,
+) -> ApiResult<SubmitSignedResponse>
+where
+    F: Future<Output = ApiResult<SubmitSignedResponse>>,
+{
+    let Some(key) = idempotency_key(headers)? else {
+        return run.await;
+    };
+    let store = state.store();
+    let scope = SUBMIT_IDEMPOTENCY_SCOPE;
+    let fingerprint = hex::encode(Sha256::digest(signed_xdr.as_bytes()));
+    match store
+        .claim_idempotency_key(wallet_id, scope, &key, &fingerprint)
+        .await?
+    {
+        IdempotencyClaim::Claimed => match run.await {
+            Ok(response) => {
+                let value = serde_json::to_value(&response).map_err(internal)?;
+                if let Err(e) = store
+                    .complete_idempotency_key(wallet_id, scope, &key, 201, &value)
+                    .await
+                {
+                    tracing::warn!(error = ?e, "failed to store idempotent submission response");
+                }
+                Ok(response)
+            }
+            Err(e) => {
+                if let Err(release) = store.release_idempotency_key(wallet_id, scope, &key).await {
+                    tracing::warn!(error = ?release, "failed to release idempotency key");
+                }
+                Err(e)
+            }
+        },
+        IdempotencyClaim::Replay { response, .. } => {
+            serde_json::from_value(response).map_err(internal)
+        }
+        IdempotencyClaim::Mismatch => Err(ApiError::ConflictWith(
+            "Idempotency-Key was already used with a different transaction".into(),
+        )),
+        IdempotencyClaim::InProgress => Err(ApiError::ConflictWith(
+            "a request with this Idempotency-Key is still in progress; retry shortly".into(),
+        )),
+    }
 }
 
 /// `POST /v1/wallets/:id/submit-signed`
@@ -290,24 +353,27 @@ pub async fn submit_signed(
         .filter(|x| !x.is_empty())
         .ok_or_else(|| ApiError::BadRequest("transaction_xdr is required".into()))?;
 
-    let outcome = relay_signed_transaction(&state, wallet_id, &wallet, &signed_xdr).await?;
+    let response = run_idempotent_submission(&state, wallet_id, &headers, &signed_xdr, async {
+        let outcome = relay_signed_transaction(&state, wallet_id, &wallet, &signed_xdr).await?;
+        if let Some(user_id) = audit_user {
+            crate::audit::record(
+                &state,
+                user_id,
+                &format!(
+                    "submitted a signed transaction ({})",
+                    outcome.response.status
+                ),
+                crate::audit::category::WALLET,
+                outcome.destination.as_deref(),
+                &headers,
+            )
+            .await;
+        }
+        Ok(outcome.response)
+    })
+    .await?;
 
-    if let Some(user_id) = audit_user {
-        crate::audit::record(
-            &state,
-            user_id,
-            &format!(
-                "submitted a signed transaction ({})",
-                outcome.response.status
-            ),
-            crate::audit::category::WALLET,
-            outcome.destination.as_deref(),
-            &headers,
-        )
-        .await;
-    }
-
-    let (code, json) = Envelope::created(outcome.response);
+    let (code, json) = Envelope::created(response);
     Ok((code, json))
 }
 
@@ -417,85 +483,90 @@ pub async fn withdraw_confirm(
         .filter(|c| !c.is_empty())
         .ok_or_else(|| ApiError::BadRequest("code is required".into()))?;
 
-    let tx_hash = hex::encode(
-        compute_inner_tx_hash(&signed_xdr, state.network())
-            .map_err(|_| ApiError::BadRequest("transaction_xdr could not be hashed".into()))?,
-    );
+    let response = run_idempotent_submission(&state, wallet_id, &headers, &signed_xdr, async {
+        let tx_hash = hex::encode(
+            compute_inner_tx_hash(&signed_xdr, state.network())
+                .map_err(|_| ApiError::BadRequest("transaction_xdr could not be hashed".into()))?,
+        );
 
-    let code_hash = octo_email::hash_otp(&code);
-    let payment = validate_signed_xdr(&signed_xdr, &wallet.stellar_account_g)?;
-    if state
-        .store()
-        .verify_and_consume_otp(user_id, "withdrawal", &code_hash, Some(&tx_hash))
-        .await
-        .is_err()
-    {
-        // Wrong/expired/reused code: never touches Horizon. Tell the user in case it wasn't them.
-        if let Some(p) = &payment {
-            let body = octo_email::templates::withdrawal_failed_email(
-                &format_amount(p.amount_stroops),
-                &p.asset_code,
-                &p.destination,
-                "an incorrect verification code was entered",
-            );
-            let _ = state
-                .email()
-                .send(&user.email, "Withdrawal attempt failed", &body)
-                .await;
+        let code_hash = octo_email::hash_otp(&code);
+        let payment = validate_signed_xdr(&signed_xdr, &wallet.stellar_account_g)?;
+        if state
+            .store()
+            .verify_and_consume_otp(user_id, "withdrawal", &code_hash, Some(&tx_hash))
+            .await
+            .is_err()
+        {
+            // Wrong/expired/reused code: never touches Horizon. Tell the user in case it wasn't them.
+            if let Some(p) = &payment {
+                let body = octo_email::templates::withdrawal_failed_email(
+                    &format_amount(p.amount_stroops),
+                    &p.asset_code,
+                    &p.destination,
+                    "an incorrect verification code was entered",
+                );
+                let _ = state
+                    .email()
+                    .send(&user.email, "Withdrawal attempt failed", &body)
+                    .await;
+            }
+            return Err(ApiError::BadRequest("invalid or expired code".into()));
         }
-        return Err(ApiError::BadRequest("invalid or expired code".into()));
-    }
 
-    let outcome = relay_signed_transaction(&state, wallet_id, &wallet, &signed_xdr).await?;
+        let outcome = relay_signed_transaction(&state, wallet_id, &wallet, &signed_xdr).await?;
 
-    crate::audit::record(
-        &state,
-        user_id,
-        &format!("confirmed a withdrawal ({})", outcome.response.status),
-        crate::audit::category::WALLET,
-        outcome.destination.as_deref(),
-        &headers,
-    )
-    .await;
+        crate::audit::record(
+            &state,
+            user_id,
+            &format!("confirmed a withdrawal ({})", outcome.response.status),
+            crate::audit::category::WALLET,
+            outcome.destination.as_deref(),
+            &headers,
+        )
+        .await;
 
-    let (amount, asset, destination) = (
-        outcome.amount_stroops.map(format_amount),
-        outcome.asset_code.clone(),
-        outcome.destination.clone(),
-    );
-    // No final email while the outcome is unknown: the reconciler settles it later.
-    let settled = outcome.response.status != "pending";
-    if let (true, Some(amount), Some(asset), Some(destination)) =
-        (settled, amount, asset, destination)
-    {
-        let body = if outcome.response.status == "confirmed" {
-            octo_email::templates::withdrawal_success_email(
-                &amount,
-                &asset,
-                &destination,
-                outcome.response.stellar_tx_hash.as_deref().unwrap_or(""),
-            )
-        } else {
-            octo_email::templates::withdrawal_failed_email(
-                &amount,
-                &asset,
-                &destination,
-                outcome
-                    .response
-                    .detail
-                    .as_deref()
-                    .unwrap_or("the transaction was rejected"),
-            )
-        };
-        let subject = if outcome.response.status == "confirmed" {
-            "Withdrawal successful"
-        } else {
-            "Withdrawal attempt failed"
-        };
-        let _ = state.email().send(&user.email, subject, &body).await;
-    }
+        let (amount, asset, destination) = (
+            outcome.amount_stroops.map(format_amount),
+            outcome.asset_code.clone(),
+            outcome.destination.clone(),
+        );
+        // No final email while the outcome is unknown: the reconciler settles it later.
+        let settled = outcome.response.status != "pending";
+        if let (true, Some(amount), Some(asset), Some(destination)) =
+            (settled, amount, asset, destination)
+        {
+            let body = if outcome.response.status == "confirmed" {
+                octo_email::templates::withdrawal_success_email(
+                    &amount,
+                    &asset,
+                    &destination,
+                    outcome.response.stellar_tx_hash.as_deref().unwrap_or(""),
+                )
+            } else {
+                octo_email::templates::withdrawal_failed_email(
+                    &amount,
+                    &asset,
+                    &destination,
+                    outcome
+                        .response
+                        .detail
+                        .as_deref()
+                        .unwrap_or("the transaction was rejected"),
+                )
+            };
+            let subject = if outcome.response.status == "confirmed" {
+                "Withdrawal successful"
+            } else {
+                "Withdrawal attempt failed"
+            };
+            let _ = state.email().send(&user.email, subject, &body).await;
+        }
 
-    let (code, json) = Envelope::created(outcome.response);
+        Ok(outcome.response)
+    })
+    .await?;
+
+    let (code, json) = Envelope::created(response);
     Ok((code, json))
 }
 

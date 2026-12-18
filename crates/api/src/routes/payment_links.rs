@@ -154,7 +154,7 @@ pub async fn create_payment_link(
 }
 
 /// Read an optional `Idempotency-Key`: 1-255 visible ASCII characters, otherwise `400`.
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let Some(raw) = headers.get("idempotency-key") else {
         return Ok(None);
     };
