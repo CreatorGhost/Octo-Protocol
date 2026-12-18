@@ -1851,3 +1851,40 @@ async fn purge_expired_tokens_removes_only_expired_rows() {
         "the live token must still be denylisted"
     );
 }
+
+#[tokio::test]
+async fn retention_sweep_drains_expired_denylist_rows_in_small_batches() {
+    use octo_store::retention::RetentionConfig;
+
+    let Some(store) = store().await else { return };
+    let expired: Vec<String> = (0..5)
+        .map(|_| format!("expired-{}", Uuid::new_v4().simple()))
+        .collect();
+    let live = format!("live-{}", Uuid::new_v4().simple());
+
+    let rows = expired.iter().map(|h| (h, "-1 hour")).chain([(&live, "1 hour")]);
+    for (hash, offset) in rows {
+        sqlx::query(
+            "INSERT INTO token_denylist (token_hash, expires_at) VALUES ($1, now() + $2::interval)",
+        )
+        .bind(hash)
+        .bind(offset)
+        .execute(store.pool())
+        .await
+        .expect("insert denylist row");
+    }
+
+    // A batch size of 2 forces several bounded statements for the five expired rows.
+    let cfg = RetentionConfig { batch_size: 2, ..RetentionConfig::default() };
+    let report = store.run_retention_sweep(&cfg).await.expect("sweep");
+    assert!(
+        report.denylist_deleted >= 5,
+        "all expired rows must be swept, got {}",
+        report.denylist_deleted
+    );
+
+    for hash in &expired {
+        assert!(!store.is_token_denylisted(hash).await.expect("check expired"));
+    }
+    assert!(store.is_token_denylisted(&live).await.expect("check live"), "live row must survive");
+}
