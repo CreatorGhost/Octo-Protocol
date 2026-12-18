@@ -930,12 +930,13 @@ pub async fn submit_payment(
     let (status, hash, detail) = match submit {
         Ok(r) if r.successful => ("confirmed", Some(r.hash), None),
         Ok(r) => {
+            // Public callers get the mapped message, never the raw Horizon code.
             let reason = r
                 .operation_codes
                 .iter()
                 .find(|c| c.as_str() != "op_success")
-                .cloned()
-                .or(r.transaction_code.clone());
+                .map(|c| crate::routes::submit::explain_code(c))
+                .or_else(|| r.transaction_code.as_deref().map(crate::routes::submit::explain_code));
             ("failed", Some(r.hash), reason)
         }
         Err(ApiError::BadRequest(msg)) => ("failed", None, Some(msg)),
