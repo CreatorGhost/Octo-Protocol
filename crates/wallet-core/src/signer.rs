@@ -61,9 +61,9 @@ impl StellarNetwork {
         match self {
             StellarNetwork::Public => Network::new_public(),
             StellarNetwork::Testnet => Network::new_test(),
-            StellarNetwork::Standalone => {
-                Network::new("Standalone Network ; February 2017".to_string())
-            }
+            // Same string as `passphrase()`, so the signing network and the advertised passphrase
+            // cannot drift apart.
+            StellarNetwork::Standalone => Network::new(self.passphrase().to_string()),
         }
     }
 
@@ -73,6 +73,33 @@ impl StellarNetwork {
             StellarNetwork::Public => "Public Global Stellar Network ; September 2015",
             StellarNetwork::Testnet => "Test SDF Network ; September 2015",
             StellarNetwork::Standalone => "Standalone Network ; February 2017",
+        }
+    }
+
+    /// Select the network whose canonical passphrase is exactly `passphrase`.
+    ///
+    /// Fail-closed, like [`StellarNetwork::parse`]: the comparison is exact (case, whitespace and
+    /// trailing characters all matter) and any unrecognized passphrase yields `None`, so a custom or
+    /// mistyped passphrase can never silently select a network to sign for.
+    pub fn from_passphrase(passphrase: &str) -> Option<StellarNetwork> {
+        [
+            StellarNetwork::Public,
+            StellarNetwork::Testnet,
+            StellarNetwork::Standalone,
+        ]
+        .into_iter()
+        .find(|network| network.passphrase() == passphrase)
+    }
+
+    /// Check that a caller-supplied `passphrase` is the one for this typed network.
+    ///
+    /// Use at boundaries that receive a passphrase alongside a typed network selection, so a
+    /// transaction built or signed for one network is never accepted for another.
+    pub fn ensure_passphrase(self, passphrase: &str) -> Result<(), WalletError> {
+        if self.passphrase() == passphrase {
+            Ok(())
+        } else {
+            Err(WalletError::NetworkMismatch)
         }
     }
 
@@ -614,6 +641,113 @@ mod tests {
         .to_vec();
         let sealed = seal(&mk, &bytes, net.crypto_context()).unwrap();
         (mk, sealed)
+    }
+
+    const ALL_NETWORKS: [StellarNetwork; 3] = [
+        StellarNetwork::Public,
+        StellarNetwork::Testnet,
+        StellarNetwork::Standalone,
+    ];
+
+    #[test]
+    fn from_passphrase_round_trips_every_network() {
+        for network in ALL_NETWORKS {
+            assert_eq!(StellarNetwork::from_passphrase(network.passphrase()), Some(network));
+        }
+    }
+
+    #[test]
+    fn from_passphrase_pins_the_published_passphrases() {
+        assert_eq!(
+            StellarNetwork::from_passphrase("Public Global Stellar Network ; September 2015"),
+            Some(StellarNetwork::Public)
+        );
+        assert_eq!(
+            StellarNetwork::from_passphrase("Test SDF Network ; September 2015"),
+            Some(StellarNetwork::Testnet)
+        );
+        assert_eq!(
+            StellarNetwork::from_passphrase("Standalone Network ; February 2017"),
+            Some(StellarNetwork::Standalone)
+        );
+    }
+
+    #[test]
+    fn from_passphrase_is_exact_and_fails_closed() {
+        for bad in [
+            "",
+            "testnet",
+            "mainnet",
+            "test sdf network ; september 2015",
+            "TEST SDF NETWORK ; SEPTEMBER 2015",
+            " Test SDF Network ; September 2015",
+            "Test SDF Network ; September 2015 ",
+            "Test SDF Network ; September 2015\n",
+            "Test SDF Network ; September 2015\0",
+            "Test SDF Future Network ; October 2022",
+            "Public Global Stellar Network ; September 2015 extra",
+        ] {
+            assert_eq!(StellarNetwork::from_passphrase(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn passphrases_are_distinct_per_network() {
+        for a in ALL_NETWORKS {
+            for b in ALL_NETWORKS {
+                assert_eq!(a.passphrase() == b.passphrase(), a == b);
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_passphrase_accepts_only_the_matching_network() {
+        for network in ALL_NETWORKS {
+            for other in ALL_NETWORKS {
+                let result = network.ensure_passphrase(other.passphrase());
+                if network == other {
+                    assert!(result.is_ok());
+                } else {
+                    assert!(matches!(result, Err(WalletError::NetworkMismatch)), "{network:?} vs {other:?}");
+                }
+            }
+            assert!(matches!(
+                network.ensure_passphrase(""),
+                Err(WalletError::NetworkMismatch)
+            ));
+        }
+    }
+
+    #[test]
+    fn signing_network_id_is_the_sha256_of_the_advertised_passphrase() {
+        use sha2::{Digest, Sha256};
+        for network in ALL_NETWORKS {
+            let expected: [u8; 32] = Sha256::digest(network.passphrase().as_bytes()).into();
+            assert_eq!(network.to_base().network_id().as_slice(), expected.as_slice(), "{network:?}");
+        }
+    }
+
+    #[test]
+    fn inner_tx_hash_differs_for_every_network() {
+        let (mk, sealed) = sealed_vector_seed(StellarNetwork::Testnet);
+        let req = PaymentRequest {
+            destination: DEST,
+            stroops: 1,
+            asset: None,
+            sequence: 1,
+            memo_id: None,
+            memo: None,
+        };
+        let inner = sign_payment(&mk, &sealed, StellarNetwork::Testnet, 0, &req).unwrap();
+
+        let hashes: Vec<[u8; 32]> = ALL_NETWORKS
+            .iter()
+            .map(|n| compute_inner_tx_hash(&inner.envelope_xdr, *n).unwrap())
+            .collect();
+
+        assert_ne!(hashes[0], hashes[1]);
+        assert_ne!(hashes[1], hashes[2]);
+        assert_ne!(hashes[0], hashes[2]);
     }
 
     #[test]

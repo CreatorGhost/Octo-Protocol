@@ -3,7 +3,7 @@
 use uuid::Uuid;
 
 use crate::error::StoreError;
-use crate::models::{WebhookDelivery, WebhookEndpoint};
+use crate::models::{WebhookDelivery, WebhookEndpoint, WebhookEndpointHealthSummary};
 use crate::Store;
 
 impl Store {
@@ -124,6 +124,41 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    /// Aggregate delivery counts and recent-success metadata for an endpoint, over its newest
+    /// `limit` deliveries only (callers bound `limit`). Reads statuses and timestamps — no payload
+    /// or response body is selected — and always returns exactly one row.
+    pub async fn webhook_endpoint_health_summary(
+        &self,
+        endpoint_id: Uuid,
+        limit: i64,
+    ) -> Result<WebhookEndpointHealthSummary, StoreError> {
+        let summary = sqlx::query_as::<_, WebhookEndpointHealthSummary>(
+            r#"
+            WITH recent AS (
+                SELECT status, created_at, updated_at
+                FROM webhook_deliveries
+                WHERE endpoint_id = $1
+                ORDER BY created_at DESC, id DESC
+                LIMIT $2
+            )
+            SELECT
+                COUNT(*)::bigint                                   AS sampled,
+                COUNT(*) FILTER (WHERE status = 'delivered')::bigint AS delivered,
+                COUNT(*) FILTER (WHERE status = 'failed')::bigint    AS failed,
+                COUNT(*) FILTER (WHERE status = 'dead')::bigint      AS dead,
+                COUNT(*) FILTER (WHERE status = 'pending')::bigint   AS pending,
+                MAX(created_at)                                    AS last_delivery_at,
+                MAX(updated_at) FILTER (WHERE status = 'delivered') AS last_successful_delivery_at
+            FROM recent
+            "#,
+        )
+        .bind(endpoint_id)
+        .bind(limit)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(summary)
     }
 
     /// An endpoint's delivery history filtered to one `status` (e.g. `dead`), newest first.
