@@ -162,17 +162,29 @@ async fn record_withdrawal(
     }
 }
 
-/// Core relay logic shared by `submit_signed` and the withdrawal OTP `confirm` endpoint: validate,
-/// allowlist-check, submit to Horizon, and record history. Callers handle auth and OTP gating.
-pub async fn relay_signed_transaction(
+/// A signed transaction that passed every check that can refuse it without touching Horizon.
+///
+/// It holds the account lock, so nothing else can submit from this account until it is consumed by
+/// [`submit_prepared`] or dropped. The withdrawal OTP is consumed between the two steps (#787).
+pub struct PreparedSubmission {
+    _sequence_guard: tokio::sync::OwnedMutexGuard<()>,
+    pub payment: Option<crate::submit_validation::PaymentSummary>,
+    /// Canonical hash of the exact transaction; the OTP is bound to this value.
+    pub tx_hash: String,
+    signed_xdr: String,
+}
+
+/// Validate a signed transaction and take the account lock: envelope, source, op allowlist,
+/// time bounds, and the withdrawal allowlist. Refusals here never reach Horizon.
+pub async fn prepare_signed_transaction(
     state: &AppState,
     wallet_id: Uuid,
     wallet: &octo_store::Wallet,
     signed_xdr: &str,
-) -> ApiResult<RelayOutcome> {
+) -> ApiResult<PreparedSubmission> {
     // Hold the account lock across validation, the Horizon submit, and persistence.
     // This makes concurrent withdrawal requests observe the post-submit sequence.
-    let _sequence_guard = state.sequence_lock(wallet.stellar_account_g.clone()).await;
+    let sequence_guard = state.sequence_lock(wallet.stellar_account_g.clone()).await;
     // Pure validation: v1 envelope, ≥1 signature, source == this wallet, op allowlist.
     let payment = validate_signed_xdr(signed_xdr, &wallet.stellar_account_g)?;
 
@@ -205,10 +217,45 @@ pub async fn relay_signed_transaction(
 
     // Compute the canonical tx hash up-front so the response/record always reference it, even
     // when Horizon submission errors out at the transport layer.
-    let precomputed_hash = hex::encode(
+    let tx_hash = hex::encode(
         compute_inner_tx_hash(signed_xdr, state.network())
             .map_err(|_| ApiError::BadRequest("transaction_xdr could not be hashed".into()))?,
     );
+
+    Ok(PreparedSubmission {
+        _sequence_guard: sequence_guard,
+        payment,
+        tx_hash,
+        signed_xdr: signed_xdr.to_string(),
+    })
+}
+
+/// Core relay: [`prepare_signed_transaction`] then [`submit_prepared`]. Used by `submit_signed`.
+pub async fn relay_signed_transaction(
+    state: &AppState,
+    wallet_id: Uuid,
+    wallet: &octo_store::Wallet,
+    signed_xdr: &str,
+) -> ApiResult<RelayOutcome> {
+    let prepared = prepare_signed_transaction(state, wallet_id, wallet, signed_xdr).await?;
+    submit_prepared(state, wallet_id, wallet, prepared).await
+}
+
+/// Record the intent, submit to Horizon, and record the settled outcome. Callers must have run
+/// [`prepare_signed_transaction`] and any authorization gate (such as an OTP) before this.
+pub async fn submit_prepared(
+    state: &AppState,
+    wallet_id: Uuid,
+    wallet: &octo_store::Wallet,
+    prepared: PreparedSubmission,
+) -> ApiResult<RelayOutcome> {
+    let PreparedSubmission {
+        _sequence_guard,
+        payment,
+        tx_hash: precomputed_hash,
+        signed_xdr,
+    } = prepared;
+    let signed_xdr = signed_xdr.as_str();
 
     // Record the intent as `pending` BEFORE touching Horizon, so a crash after the network
     // accepts the transaction leaves a row the reconciler can resolve by hash.
@@ -484,21 +531,18 @@ pub async fn withdraw_confirm(
         .ok_or_else(|| ApiError::BadRequest("code is required".into()))?;
 
     let response = run_idempotent_submission(&state, wallet_id, &headers, &signed_xdr, async {
-        let tx_hash = hex::encode(
-            compute_inner_tx_hash(&signed_xdr, state.network())
-                .map_err(|_| ApiError::BadRequest("transaction_xdr could not be hashed".into()))?,
-        );
-
+        // All refusals happen before the code is spent: it is consumed only for a transaction
+        // that will actually be sent, and the account lock is held until it is.
+        let prepared = prepare_signed_transaction(&state, wallet_id, &wallet, &signed_xdr).await?;
         let code_hash = octo_email::hash_otp(&code);
-        let payment = validate_signed_xdr(&signed_xdr, &wallet.stellar_account_g)?;
         if state
             .store()
-            .verify_and_consume_otp(user_id, "withdrawal", &code_hash, Some(&tx_hash))
+            .verify_and_consume_otp(user_id, "withdrawal", &code_hash, Some(&prepared.tx_hash))
             .await
             .is_err()
         {
             // Wrong/expired/reused code: never touches Horizon. Tell the user in case it wasn't them.
-            if let Some(p) = &payment {
+            if let Some(p) = &prepared.payment {
                 let body = octo_email::templates::withdrawal_failed_email(
                     &format_amount(p.amount_stroops),
                     &p.asset_code,
@@ -513,7 +557,7 @@ pub async fn withdraw_confirm(
             return Err(ApiError::BadRequest("invalid or expired code".into()));
         }
 
-        let outcome = relay_signed_transaction(&state, wallet_id, &wallet, &signed_xdr).await?;
+        let outcome = submit_prepared(&state, wallet_id, &wallet, prepared).await?;
 
         crate::audit::record(
             &state,
