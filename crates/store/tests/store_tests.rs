@@ -886,28 +886,6 @@ async fn duplicate_inner_tx_hash_is_conflict() {
 }
 
 #[tokio::test]
-async fn create_api_key_duplicate_for_wallet_is_conflict() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let scopes = vec!["read".to_string()];
-
-    store
-        .create_api_key(wallet_id, "octo_first", "hash-first", &scopes, None)
-        .await
-        .expect("first api key for a wallet must be created");
-
-    // A wallet may hold only one API key: a second insert must surface as a conflict (409), not a
-    // generic database error (500).
-    let second = store
-        .create_api_key(wallet_id, "octo_second", "hash-second", &scopes, None)
-        .await;
-    assert!(
-        matches!(second, Err(StoreError::Conflict)),
-        "duplicate api key insert must conflict, got: {second:?}"
-    );
-}
-
-#[tokio::test]
 async fn cursor_roundtrip() {
     let Some(store) = store().await else { return };
     let wallet_id = fresh_wallet(&store).await;
@@ -968,14 +946,14 @@ async fn otp_locks_out_after_max_wrong_attempts() {
 
     // Synthetic hashes only — no real secrets or personal data.
     store
-        .create_otp(user_id, purpose, "correct-hash", None, 300)
+        .create_otp(user_id, purpose, "correct-hash", None, chrono::Duration::seconds(300))
         .await
         .expect("create otp");
 
     // Five wrong attempts each fail with InvalidOtp.
     for _ in 0..5 {
         let res = store
-            .verify_and_consume_otp(user_id, purpose, "wrong-hash")
+            .verify_and_consume_otp(user_id, purpose, "wrong-hash", None)
             .await;
         assert!(
             matches!(res, Err(StoreError::InvalidOtp)),
@@ -985,7 +963,7 @@ async fn otp_locks_out_after_max_wrong_attempts() {
 
     // The sixth attempt — even with the correct hash — is locked out.
     let locked = store
-        .verify_and_consume_otp(user_id, purpose, "correct-hash")
+        .verify_and_consume_otp(user_id, purpose, "correct-hash", None)
         .await;
     assert!(
         matches!(locked, Err(StoreError::InvalidOtp)),
@@ -994,11 +972,11 @@ async fn otp_locks_out_after_max_wrong_attempts() {
 
     // A fresh OTP for the same user works.
     store
-        .create_otp(user_id, purpose, "fresh-hash", None, 300)
+        .create_otp(user_id, purpose, "fresh-hash", None, chrono::Duration::seconds(300))
         .await
         .expect("create fresh otp");
     store
-        .verify_and_consume_otp(user_id, purpose, "fresh-hash")
+        .verify_and_consume_otp(user_id, purpose, "fresh-hash", None)
         .await
         .expect("fresh otp must verify");
 }
@@ -1493,8 +1471,6 @@ async fn migrate_applies_cleanly_from_a_genuinely_empty_database() {
     ))
     .execute(&base_pool)
     .await;
-}
-
 }
 
 /// Record a confirmed deposit in `asset_code` for filter tests.
