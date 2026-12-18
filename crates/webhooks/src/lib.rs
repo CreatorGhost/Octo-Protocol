@@ -117,7 +117,14 @@ impl WebhookSender {
             "event": event.event_type,
             "data": event.data,
         });
-        let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
+        // Fail closed: never sign or send a substitute (e.g. empty) body.
+        let body_bytes = match serde_json::to_vec(&body) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!(error = ?e, "could not serialize webhook body");
+                return 0;
+            }
+        };
 
         let mut delivered = 0;
         for ep in endpoints {
