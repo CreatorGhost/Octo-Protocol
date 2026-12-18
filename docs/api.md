@@ -280,6 +280,17 @@ fetching signing info or relaying a payment answers `410`. `submit-signed` for a
 that is no longer `pending` answers `409`. Polling a pending payment on a closed link reports
 the link's `expired`/`cancelled` status straight away.
 
+### Amount mismatches
+
+A matched deposit is compared with the intent's expected amount in stroops:
+
+- Exact match: the payment becomes `confirmed` and `payment_link.paid` fires.
+- Less than expected: the payment becomes `underpaid`; the deposit stays linked.
+- More than expected: the payment becomes `overpaid`; the deposit stays linked.
+
+Both mismatch states are terminal, so a later deposit to the same intent address never
+overwrites them. Only the call that changes the state fires `payment_link.mismatched`.
+
 ### Late payments
 
 A deposit is matched to a payment only if, when ingest records it, the payment is still

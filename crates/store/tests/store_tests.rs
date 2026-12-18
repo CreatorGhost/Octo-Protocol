@@ -601,6 +601,22 @@ async fn payment_link_mismatched_deposit_records_the_transaction_but_does_not_co
         .await
         .expect("by address")
         .is_none());
+
+    // A later mismatch label must not overwrite the first classification.
+    assert!(!store
+        .mark_payment_link_payment_mismatched(intent.id, dep.id, "overpaid")
+        .await
+        .expect("second mark"));
+    // Undocumented labels are refused outright, never written.
+    assert!(!store
+        .mark_payment_link_payment_mismatched(intent.id, dep.id, "confirmed")
+        .await
+        .expect("bogus label"));
+    let still = store
+        .get_payment_link_payment(link.id, intent.id)
+        .await
+        .expect("get payment");
+    assert_eq!(still.status, "underpaid");
 }
 
 #[tokio::test]

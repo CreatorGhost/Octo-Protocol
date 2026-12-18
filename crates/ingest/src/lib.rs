@@ -429,12 +429,9 @@ impl Ingestor {
 
         // Exact match confirms; anything else is a mismatch the merchant/payer must be told
         // about — never silently absorbed as if it were correct, and never confirmed either.
-        if tx.amount_stroops != payment.amount_usdc_stroops {
-            let status = if tx.amount_stroops < payment.amount_usdc_stroops {
-                "underpaid"
-            } else {
-                "overpaid"
-            };
+        if let Some(status) =
+            payment_mismatch_status(payment.amount_usdc_stroops, tx.amount_stroops)
+        {
             tracing::warn!(
                 payment_id = %payment.id,
                 expected = payment.amount_usdc_stroops,
@@ -593,6 +590,17 @@ fn is_balance_id(id: &str) -> bool {
 /// when Horizon omits it.
 fn is_from_successful_tx(rec: &PaymentRecord) -> bool {
     rec.transaction_successful
+}
+
+/// Classify a payment-link deposit against the intended amount; `None` is an exact match.
+///
+/// A plain comparison of stroops, so there is no rounding or arithmetic to overflow.
+fn payment_mismatch_status(expected: i64, received: i64) -> Option<&'static str> {
+    match received.cmp(&expected) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some("underpaid"),
+        std::cmp::Ordering::Greater => Some("overpaid"),
+    }
 }
 
 /// Operation types that deliver funds to their destination account.
@@ -1138,6 +1146,21 @@ mod tests {
     use horizon::{PaymentRecord, TransactionRecord};
 
     const BASE: &str = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6";
+
+    #[test]
+    fn payment_mismatch_status_classifies_exact_under_and_over() {
+        assert_eq!(payment_mismatch_status(10_000_000, 10_000_000), None);
+        assert_eq!(payment_mismatch_status(10_000_000, 9_999_999), Some("underpaid"));
+        assert_eq!(payment_mismatch_status(10_000_000, 10_000_001), Some("overpaid"));
+    }
+
+    #[test]
+    fn payment_mismatch_status_handles_zero_and_extreme_amounts() {
+        assert_eq!(payment_mismatch_status(10_000_000, 0), Some("underpaid"));
+        assert_eq!(payment_mismatch_status(0, 0), None);
+        assert_eq!(payment_mismatch_status(i64::MIN, i64::MAX), Some("overpaid"));
+        assert_eq!(payment_mismatch_status(i64::MAX, i64::MIN), Some("underpaid"));
+    }
 
     // The attribution logic is pure; mirror it as free functions so these unit tests need no DB.
     // The DB-backed process()/poll_once() path is covered by the integration test.

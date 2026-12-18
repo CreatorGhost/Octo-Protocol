@@ -342,6 +342,10 @@ impl Store {
         transaction_id: Uuid,
         status: &str,
     ) -> Result<bool, StoreError> {
+        // Fail closed: any other label would be a state the public API doesn't document.
+        if !matches!(status, "underpaid" | "overpaid") {
+            return Ok(false);
+        }
         let res = sqlx::query(
             r#"
             UPDATE payment_link_payments
