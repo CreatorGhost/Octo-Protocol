@@ -1678,6 +1678,27 @@ async fn idempotency_key_purged_after_expiry_is_claimable_again() {
     );
 }
 
+#[tokio::test]
+async fn rate_limit_windows_end_on_fixed_clock_boundaries() {
+    let Some(store) = store().await else { return };
+    let key = format!("rl-{}", Uuid::new_v4().simple());
+    let window = std::time::Duration::from_secs(60);
+
+    assert_eq!(store.rate_limit_hit(&key, "test", window).await.unwrap(), 1);
+    assert_eq!(store.rate_limit_hit(&key, "test", window).await.unwrap(), 2);
+
+    // Every replica must agree on the window end: a whole multiple of the window length.
+    let aligned: bool = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM expires_at)::bigint % 60) = 0
+         FROM rate_limit_buckets WHERE key = $1 AND class = 'test'",
+    )
+    .bind(&key)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(aligned, "window expiry must sit on a fixed clock boundary");
+}
+
 // ---------------------------------------------------------------------------
 // #491 — Concurrent deposit insert dedup across pool connections
 // ---------------------------------------------------------------------------
