@@ -459,21 +459,6 @@ mod tests {
             assert!(nonces.insert(sealed.nonce), "nonce reused across seal calls");
         }
     }
-        }
-    }
-
-    #[test]
-    fn nonce_is_never_reused_across_many_seals_of_identical_plaintext() {
-        let mk = key();
-        let secret = b"identical plaintext";
-        let mut nonces = std::collections::HashSet::with_capacity(10_000);
-
-        for _ in 0..10_000 {
-            let sealed = seal(&mk, secret, CTX).unwrap();
-            assert!(nonces.insert(sealed.nonce), "nonce reused across seal calls");
-        }
-    }
-
     #[test]
     fn nonces_show_no_correlation_with_varying_plaintext_and_key_across_a_large_sample() {
         const SAMPLE_SIZE: usize = 10_000;
