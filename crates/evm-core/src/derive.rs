@@ -78,6 +78,24 @@ pub fn evm_derivation_path(index: u32) -> Result<DerivationPath, EvmCoreError> {
     Ok(path)
 }
 
+/// Word counts permitted by BIP-39 (128 to 256 bits of entropy).
+const VALID_MNEMONIC_WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
+
+/// Reject a mnemonic whose word count BIP-39 does not allow.
+///
+/// Checks the count only; wordlist and checksum are validated by the BIP-39 parser.
+/// Call this before any seed or key is built. The error reports the count, never the phrase.
+pub fn validate_mnemonic_word_count(phrase: &str) -> Result<(), EvmCoreError> {
+    let words = phrase.split_whitespace().count();
+    if VALID_MNEMONIC_WORD_COUNTS.contains(&words) {
+        Ok(())
+    } else {
+        Err(EvmCoreError::Derivation(format!(
+            "mnemonic has {words} words; expected 12, 15, 18, 21 or 24"
+        )))
+    }
+}
+
 /// Derive the secp256k1 signing key for `index` from a BIP-39 seed.
 ///
 /// The returned key is wrapped in [`Zeroizing`] and wiped on drop.
@@ -141,6 +159,40 @@ mod tests {
             Err(EvmCoreError::Derivation(_))
         ));
         assert!(derive_signing_key(&seed, 0).is_ok());
+    }
+
+    #[test]
+    fn validate_mnemonic_word_count_accepts_bip39_lengths() {
+        for words in [12usize, 15, 18, 21, 24] {
+            let phrase = vec!["abandon"; words].join(" ");
+            assert!(validate_mnemonic_word_count(&phrase).is_ok(), "{words} words");
+        }
+        // Extra whitespace does not change the word count.
+        let spaced = format!("  {}  ", vec!["abandon"; 12].join("   "));
+        assert!(validate_mnemonic_word_count(&spaced).is_ok());
+    }
+
+    #[test]
+    fn validate_mnemonic_word_count_rejects_other_lengths() {
+        for words in [0usize, 1, 11, 13, 14, 16, 23, 25, 48] {
+            let phrase = vec!["abandon"; words].join(" ");
+            assert!(
+                matches!(
+                    validate_mnemonic_word_count(&phrase),
+                    Err(EvmCoreError::Derivation(_))
+                ),
+                "{words} words"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_mnemonic_word_count_error_omits_phrase() {
+        let err = validate_mnemonic_word_count("abandon abandon abandon").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "derivation error: mnemonic has 3 words; expected 12, 15, 18, 21 or 24"
+        );
     }
 
     // ---------------------------------------------------------------------
