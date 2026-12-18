@@ -237,8 +237,8 @@ async fn stalling_endpoint(send_headers: bool) -> SocketAddr {
     addr
 }
 
-/// Like [`harness`], but against `addr` with a custom total delivery deadline.
-async fn stalled_harness(addr: SocketAddr, deadline: Duration) -> Option<Harness> {
+/// Like [`harness`], but delivering to `addr` with an optional total delivery deadline.
+async fn harness_at(addr: SocketAddr, deadline: Option<Duration>) -> Option<Harness> {
     let url = database_url()?;
     std::env::set_var("OCTO_ALLOW_LOCAL_WEBHOOKS", "1");
     let store = Store::connect(&url).await.expect("connect");
@@ -246,7 +246,7 @@ async fn stalled_harness(addr: SocketAddr, deadline: Duration) -> Option<Harness
     let wallet = store
         .create_wallet(NewWallet {
             network: "testnet",
-            stellar_account_g: &format!("GWEBHOOKDEADLINE-{}", Uuid::new_v4().simple()),
+            stellar_account_g: &format!("GWEBHOOKAT-{}", Uuid::new_v4().simple()),
             sealed_ciphertext: b"ct",
             sealed_nonce: b"n",
             sealed_salt: b"s",
@@ -261,14 +261,15 @@ async fn stalled_harness(addr: SocketAddr, deadline: Duration) -> Option<Harness
         .create_webhook_endpoint(wallet.id, &format!("http://{addr}/hook"), "dispatch-secret")
         .await
         .unwrap();
-    let sender = WebhookSender::new(store.clone())
-        .with_delivery_timeout(deadline)
-        .with_retry_policy(RetryPolicy {
-            max_attempts: 3,
-            base_delay_ms: 10,
-            max_delay_ms: 20,
-            ..RetryPolicy::default()
-        });
+    let mut sender = WebhookSender::new(store.clone()).with_retry_policy(RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 10,
+        max_delay_ms: 20,
+        ..RetryPolicy::default()
+    });
+    if let Some(deadline) = deadline {
+        sender = sender.with_delivery_timeout(deadline);
+    }
     Some(Harness {
         store,
         sender,
@@ -278,10 +279,32 @@ async fn stalled_harness(addr: SocketAddr, deadline: Duration) -> Option<Harness
     })
 }
 
+/// A raw TCP endpoint answering the n-th connection with `responses[n]` (last one repeats).
+async fn scripted_endpoint(responses: Vec<&'static str>) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicU32::new(0));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let n = hits.fetch_add(1, Ordering::SeqCst) as usize;
+            let reply = responses[n.min(responses.len() - 1)];
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
 #[tokio::test]
 async fn one_total_deadline_bounds_retries_against_a_silent_endpoint() {
     let addr = stalling_endpoint(false).await;
-    let Some(h) = stalled_harness(addr, Duration::from_millis(400)).await else {
+    let Some(h) = harness_at(addr, Some(Duration::from_millis(400))).await else {
         eprintln!("SKIPPED: set DATABASE_URL");
         return;
     };
@@ -300,7 +323,7 @@ async fn one_total_deadline_bounds_retries_against_a_silent_endpoint() {
 #[tokio::test]
 async fn one_total_deadline_bounds_a_slow_response_body() {
     let addr = stalling_endpoint(true).await;
-    let Some(h) = stalled_harness(addr, Duration::from_millis(400)).await else {
+    let Some(h) = harness_at(addr, Some(Duration::from_millis(400))).await else {
         eprintln!("SKIPPED: set DATABASE_URL");
         return;
     };
@@ -313,4 +336,43 @@ async fn one_total_deadline_bounds_a_slow_response_body() {
     let d = only_delivery(&h).await;
     assert_eq!(d.status, "failed");
     assert!(d.attempts >= 1);
+}
+
+#[tokio::test]
+async fn retry_after_seconds_delays_the_retry_before_success() {
+    let addr = scripted_endpoint(vec![
+        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let started = Instant::now();
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 1);
+    assert!(started.elapsed() >= Duration::from_secs(1), "hint ignored");
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "delivered");
+    assert_eq!(d.attempts, 2);
+}
+
+#[tokio::test]
+async fn malformed_retry_after_falls_back_to_normal_backoff() {
+    let addr = scripted_endpoint(vec![
+        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: soon\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let started = Instant::now();
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "fallback too slow"
+    );
+    assert_eq!(only_delivery(&h).await.status, "delivered");
 }

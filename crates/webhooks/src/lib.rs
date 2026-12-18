@@ -35,6 +35,9 @@ pub const RESPONSE_SNIPPET_MAX_BYTES: usize = 1024;
 /// Extra bytes read past the snippet cap so a secret straddling the cut is still redacted.
 const REDACTION_SLACK_BYTES: usize = 1024;
 
+/// Upper bound on a `Retry-After` hint we will wait for, so a hostile endpoint cannot stall us.
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
+
 /// Default retry policy: 3 attempts, ~1s then ~2s backoff, bounded by the delivery timeout.
 fn default_retry_policy() -> RetryPolicy {
     RetryPolicy {
@@ -52,6 +55,8 @@ struct AttemptOutcome {
     status: Option<u16>,
     /// Redacted, truncated response body.
     body_snippet: Option<String>,
+    /// Bounded `Retry-After` hint from the endpoint, if it sent a usable one.
+    retry_after: Option<Duration>,
 }
 
 impl AttemptOutcome {
@@ -65,6 +70,18 @@ impl Retriable for AttemptOutcome {
     fn is_retriable(&self) -> bool {
         self.status.is_none_or(|s| s >= 500)
     }
+}
+
+/// Parse a `Retry-After` header given in delta-seconds, clamped to [`RETRY_AFTER_MAX`].
+///
+/// HTTP-date values and anything malformed return `None`, so the caller falls back to backoff.
+pub fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs).min(RETRY_AFTER_MAX))
 }
 
 /// Sends signed webhooks for a wallet's active endpoints, with retry + delivery logging.
@@ -168,10 +185,17 @@ impl WebhookSender {
                         let outcome = self.attempt_once(ep, signature_ref, body_bytes).await;
                         *last_ref.lock().unwrap() = outcome.clone();
                         if outcome.is_success() {
-                            Ok(outcome)
-                        } else {
-                            Err(outcome)
+                            return Ok(outcome);
                         }
+                        // Honor the endpoint's hint before the next attempt; the outer deadline still bounds it.
+                        let more =
+                            attempts_ref.load(Ordering::Relaxed) < self.retry_policy.max_attempts;
+                        if let (true, true, Some(hint)) =
+                            (more, outcome.is_retriable(), outcome.retry_after)
+                        {
+                            tokio::time::sleep(hint).await;
+                        }
+                        Err(outcome)
                     }
                 },
             ),
@@ -241,9 +265,15 @@ impl WebhookSender {
             }
         }
 
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after);
         AttemptOutcome {
             status: Some(status),
             body_snippet: response_snippet(&raw, &[signature, ep.secret.as_str()]),
+            retry_after,
         }
     }
 }
@@ -374,7 +404,30 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_url, response_snippet, RESPONSE_SNIPPET_MAX_BYTES};
+    use super::{is_safe_url, parse_retry_after, response_snippet, RESPONSE_SNIPPET_MAX_BYTES};
+    use std::time::Duration;
+
+    #[test]
+    fn retry_after_accepts_delta_seconds_and_clamps_to_the_ceiling() {
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after("3600"), Some(super::RETRY_AFTER_MAX));
+        assert_eq!(parse_retry_after("99999999999999999999999"), None);
+    }
+
+    #[test]
+    fn retry_after_falls_back_on_malformed_or_date_values() {
+        for raw in [
+            "",
+            "-1",
+            "+5",
+            "1.5",
+            "soon",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after(raw), None, "{raw:?}");
+        }
+    }
 
     // --- Standard Public URLs ---
     #[test]
