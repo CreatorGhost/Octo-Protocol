@@ -684,19 +684,12 @@ paths:
       summary: Get a signed Cloudinary upload signature
       description: >
         Returns a short-lived signature the client uses to upload media directly to Cloudinary.
-        The response never contains the API secret. If the server has no Cloudinary settings
-        configured, this endpoint answers 503 (`service_unavailable`) — the request itself was
-        valid, so it is not a client error.
+        The signed params are exactly `folder` (server-pinned) and `timestamp`; the client must
+        send no other upload params. Caller-supplied params are not accepted. The response never
+        contains the API secret. If the server has no Cloudinary settings configured, this
+        endpoint answers 503 (`service_unavailable`) — the request itself was valid, so it is not
+        a client error.
       operationId: uploadSignature
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                folder:
-                  type: string
       responses:
         "200":
           description: OK

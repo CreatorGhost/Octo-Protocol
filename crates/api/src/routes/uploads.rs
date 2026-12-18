@@ -17,11 +17,22 @@ use sha2::{Digest, Sha256};
 /// Folder every payment-link image lands in, so uploads can't scatter across the account.
 const UPLOAD_FOLDER: &str = "octo/payment-links";
 
-/// Build the canonical Cloudinary signature for the fixed upload parameter set. Keeping this
-/// pure makes the exact signed payload testable without credentials or an HTTP server.
-pub fn cloudinary_signature(folder: &str, timestamp: i64, api_secret: &str) -> String {
-    let to_sign = format!("folder={folder}&timestamp={timestamp}{api_secret}");
-    hex::encode(Sha256::digest(to_sign.as_bytes()))
+/// The only upload params Octo signs or accepts, in the exact set Cloudinary must see.
+fn permitted_upload_params(timestamp: i64) -> Vec<(&'static str, String)> {
+    vec![("folder", UPLOAD_FOLDER.to_string()), ("timestamp", timestamp.to_string())]
+}
+
+/// Cloudinary signature over `params`, sorted by key, joined as `k=v` with `&`, then the secret.
+/// Pure so the exact signed payload is testable without credentials or an HTTP server.
+pub fn cloudinary_signature(params: &[(&str, String)], api_secret: &str) -> String {
+    let mut sorted: Vec<_> = params.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let joined = sorted
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    hex::encode(Sha256::digest(format!("{joined}{api_secret}").as_bytes()))
 }
 
 #[derive(Debug, Serialize)]
@@ -52,12 +63,9 @@ pub async fn upload_signature(
 
     let timestamp = crate::auth::now_secs();
 
-    // Cloudinary's signature: every upload param except file/cloud_name/resource_type/api_key,
-    // sorted by key, joined as `k=v` with `&`, then the API secret appended with no delimiter.
-    // Cloudinary validates both SHA-1 (its SDK default) and SHA-256; SHA-256 is used here as the
-    // stronger option — the client must not send any param that isn't signed below, or the
-    // signature check fails, which is exactly what pins uploads to this folder.
-    let signature = cloudinary_signature(UPLOAD_FOLDER, timestamp, &cfg.api_secret);
+    // Client must send exactly these params; any extra or altered one fails Cloudinary's check.
+    let params = permitted_upload_params(timestamp);
+    let signature = cloudinary_signature(&params, &cfg.api_secret);
 
     Ok(Envelope::ok(UploadSignature {
         cloud_name: cfg.cloud_name,
@@ -70,13 +78,57 @@ pub async fn upload_signature(
 
 #[cfg(test)]
 mod tests {
-    use super::cloudinary_signature;
+    use super::{cloudinary_signature, permitted_upload_params, UPLOAD_FOLDER};
+
+    fn canonical() -> Vec<(&'static str, String)> {
+        permitted_upload_params(1_700_000_000)
+    }
 
     #[test]
     fn cloudinary_signature_matches_known_answer() {
         assert_eq!(
-            cloudinary_signature("octo/payment-links", 1_700_000_000, "test-secret"),
+            cloudinary_signature(&canonical(), "test-secret"),
             "dc35a5c6293acd15c03beb32429415160bcb09f30e7a10d7ffa933c69908a443"
         );
+    }
+
+    #[test]
+    fn permitted_params_are_exactly_folder_and_timestamp() {
+        let keys: Vec<_> = canonical().iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, vec!["folder", "timestamp"]);
+        assert_eq!(canonical()[0].1, UPLOAD_FOLDER);
+    }
+
+    #[test]
+    fn signature_ignores_caller_param_order() {
+        let mut reversed = canonical();
+        reversed.reverse();
+        assert_eq!(
+            cloudinary_signature(&reversed, "test-secret"),
+            cloudinary_signature(&canonical(), "test-secret")
+        );
+    }
+
+    #[test]
+    fn extra_param_changes_signature() {
+        // An unsigned extra param (e.g. `overwrite=true`) must not verify against the same signature.
+        let mut extra = canonical();
+        extra.push(("overwrite", "true".to_string()));
+        assert_ne!(
+            cloudinary_signature(&extra, "test-secret"),
+            cloudinary_signature(&canonical(), "test-secret")
+        );
+    }
+
+    #[test]
+    fn folder_or_timestamp_change_invalidates_signature() {
+        let base = cloudinary_signature(&canonical(), "test-secret");
+        let other_folder = vec![
+            ("folder", "octo/other".to_string()),
+            ("timestamp", "1700000000".to_string()),
+        ];
+        let other_time = permitted_upload_params(1_700_000_001);
+        assert_ne!(cloudinary_signature(&other_folder, "test-secret"), base);
+        assert_ne!(cloudinary_signature(&other_time, "test-secret"), base);
     }
 }
