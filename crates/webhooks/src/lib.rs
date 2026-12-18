@@ -57,6 +57,8 @@ struct AttemptOutcome {
     body_snippet: Option<String>,
     /// Bounded `Retry-After` hint from the endpoint, if it sent a usable one.
     retry_after: Option<Duration>,
+    /// Endpoint was deleted or deactivated mid-delivery, so no request was sent.
+    withdrawn: bool,
 }
 
 impl AttemptOutcome {
@@ -68,7 +70,7 @@ impl AttemptOutcome {
 // Transport errors and 5xx are transient; any other non-2xx is the endpoint's final answer.
 impl Retriable for AttemptOutcome {
     fn is_retriable(&self) -> bool {
-        self.status.is_none_or(|s| s >= 500)
+        !self.withdrawn && self.status.is_none_or(|s| s >= 500)
     }
 }
 
@@ -182,7 +184,15 @@ impl WebhookSender {
                 move || {
                     attempts_ref.fetch_add(1, Ordering::Relaxed);
                     async move {
-                        let outcome = self.attempt_once(ep, signature_ref, body_bytes).await;
+                        // Re-checked before every attempt, so queued retries never reach a deleted endpoint.
+                        let outcome = if self.endpoint_withdrawn(ep.id).await {
+                            AttemptOutcome {
+                                withdrawn: true,
+                                ..AttemptOutcome::default()
+                            }
+                        } else {
+                            self.attempt_once(ep, signature_ref, body_bytes).await
+                        };
                         *last_ref.lock().unwrap() = outcome.clone();
                         if outcome.is_success() {
                             return Ok(outcome);
@@ -232,6 +242,14 @@ impl WebhookSender {
         status == "delivered"
     }
 
+    /// True unless the endpoint is still active; a lookup error fails closed.
+    async fn endpoint_withdrawn(&self, id: Uuid) -> bool {
+        !matches!(
+            self.store.webhook_endpoint_is_dispatchable(id).await,
+            Ok(true)
+        )
+    }
+
     /// One signed POST. Reads at most a bounded prefix of the response body.
     async fn attempt_once(
         &self,
@@ -274,6 +292,7 @@ impl WebhookSender {
             status: Some(status),
             body_snippet: response_snippet(&raw, &[signature, ep.secret.as_str()]),
             retry_after,
+            withdrawn: false,
         }
     }
 }

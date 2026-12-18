@@ -280,10 +280,11 @@ async fn harness_at(addr: SocketAddr, deadline: Option<Duration>) -> Option<Harn
 }
 
 /// A raw TCP endpoint answering the n-th connection with `responses[n]` (last one repeats).
-async fn scripted_endpoint(responses: Vec<&'static str>) -> SocketAddr {
+async fn scripted_endpoint(responses: Vec<&'static str>) -> (SocketAddr, Arc<AtomicU32>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicU32::new(0));
+    let counter = hits.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -298,7 +299,7 @@ async fn scripted_endpoint(responses: Vec<&'static str>) -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, counter)
 }
 
 #[tokio::test]
@@ -340,7 +341,7 @@ async fn one_total_deadline_bounds_a_slow_response_body() {
 
 #[tokio::test]
 async fn retry_after_seconds_delays_the_retry_before_success() {
-    let addr = scripted_endpoint(vec![
+    let (addr, _) = scripted_endpoint(vec![
         "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
     ])
@@ -359,7 +360,7 @@ async fn retry_after_seconds_delays_the_retry_before_success() {
 
 #[tokio::test]
 async fn malformed_retry_after_falls_back_to_normal_backoff() {
-    let addr = scripted_endpoint(vec![
+    let (addr, _) = scripted_endpoint(vec![
         "HTTP/1.1 503 Service Unavailable\r\nRetry-After: soon\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
     ])
@@ -375,4 +376,44 @@ async fn malformed_retry_after_falls_back_to_normal_backoff() {
         "fallback too slow"
     );
     assert_eq!(only_delivery(&h).await.status, "delivered");
+}
+
+#[tokio::test]
+async fn a_deleted_endpoint_gets_no_dispatch_after_deletion() {
+    let (addr, hits) = scripted_endpoint(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    h.store.delete_webhook(h.endpoint_id).await.unwrap();
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_queued_retry_is_not_sent_once_the_endpoint_is_deleted() {
+    // The 503 asks for a 1s wait; the endpoint is soft-deleted during that wait.
+    let (addr, hits) = scripted_endpoint(vec![
+        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let store = h.store.clone();
+    let endpoint_id = h.endpoint_id;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        store.delete_webhook(endpoint_id).await.unwrap();
+    });
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "retry sent after deletion");
+    // The historical row is kept, not removed by the deletion.
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "failed");
 }

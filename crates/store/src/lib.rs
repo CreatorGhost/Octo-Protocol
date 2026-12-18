@@ -2109,6 +2109,17 @@ impl Store {
         Ok(rows)
     }
 
+    /// Whether an endpoint may still receive deliveries (active and not soft-deleted).
+    pub async fn webhook_endpoint_is_dispatchable(&self, id: Uuid) -> Result<bool, StoreError> {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM webhook_endpoints WHERE id = $1 AND active = true AND deleted_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(live)
+    }
+
     /// Soft delete a webhook endpoint by setting its deleted_at timestamp and deactivating it.
     pub async fn delete_webhook(&self, id: Uuid) -> Result<(), StoreError> {
         sqlx::query(
