@@ -321,6 +321,11 @@ impl Store {
                 Some((seq, hash)) if seq != last_seq || hash != prev => {
                     report.status = broken(Some(seq), "head disagrees with chain")
                 }
+                // Committed legacy rows after the chain began were not chained (in-flight ones are
+                // invisible to this snapshot).
+                Some(_) if report.unchained_rows > 0 => {
+                    report.status = broken(None, "unchained rows present after the chain started")
+                }
                 Some(_) => {}
             },
         }

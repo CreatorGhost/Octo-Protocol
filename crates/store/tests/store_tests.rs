@@ -1208,6 +1208,94 @@ async fn list_audit_logs_filters_by_category_and_search_correctly() {
     assert_eq!(all[0].action, "rotated api key");
 }
 
+/// Insert a pre-chain (`seq IS NULL`) row directly, as a legacy writer or a DB-only attacker would.
+async fn insert_unchained_audit_row(store: &Store, user_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO audit_logs (id, user_id, action, category)
+         VALUES ($1, $2, 'injected', 'wallet')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user_id)
+    .execute(store.pool())
+    .await
+    .expect("insert unchained row");
+}
+
+#[tokio::test]
+async fn audit_chain_verification_distinguishes_legacy_rows_from_chain_gaps() {
+    let Some(store) = store().await else { return };
+    let user_id = fresh_user(&store).await;
+    let key = octo_store::AuditChainKey::new(zeroize::Zeroizing::new([9u8; 32]));
+
+    // Before the chain starts, unchained rows are legacy: reported, not broken.
+    insert_unchained_audit_row(&store, user_id).await;
+    let legacy = store.verify_audit_chain(&key, user_id).await.expect("verify legacy");
+    assert_eq!(legacy.status, octo_store::AuditChainStatus::Unchained);
+    assert_eq!(legacy.unchained_rows, 1);
+
+    // The first append adopts the legacy row and chains the new one after it.
+    store
+        .record_audit(&key, user_id, "signed in", "authentication", None, None)
+        .await
+        .expect("record");
+    let intact = store.verify_audit_chain(&key, user_id).await.expect("verify chained");
+    assert_eq!(intact.status, octo_store::AuditChainStatus::Intact);
+    assert_eq!(intact.rows_verified, 2);
+
+    // An unchained row committed after the chain started is not chain output: flag it.
+    insert_unchained_audit_row(&store, user_id).await;
+    let injected = store.verify_audit_chain(&key, user_id).await.expect("verify injected");
+    assert_eq!(
+        injected.status,
+        octo_store::AuditChainStatus::Broken {
+            seq: None,
+            reason: "unchained rows present after the chain started",
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_chain_verification_stays_coherent_during_concurrent_appends() {
+    let Some(store) = store().await else { return };
+    let user_id = fresh_user(&store).await;
+    let key = octo_store::AuditChainKey::new(zeroize::Zeroizing::new([9u8; 32]));
+    store
+        .record_audit(&key, user_id, "signed in", "authentication", None, None)
+        .await
+        .expect("seed");
+
+    // Appends and verifications interleave. An in-flight append must never look like a gap or a
+    // head mismatch, so no verification may report Broken.
+    let mut appends = Vec::new();
+    let mut verifies = Vec::new();
+    for _ in 0..16 {
+        let (s, k) = (store.clone(), key.clone());
+        appends.push(tokio::spawn(async move {
+            s.record_audit(&k, user_id, "concurrent", "authentication", None, None)
+                .await
+                .expect("append");
+        }));
+        let (s, k) = (store.clone(), key.clone());
+        verifies.push(tokio::spawn(async move {
+            s.verify_audit_chain(&k, user_id).await.expect("verify").status
+        }));
+    }
+    for task in appends {
+        task.await.expect("append task");
+    }
+    for task in verifies {
+        let status = task.await.expect("verify task");
+        assert!(
+            !matches!(status, octo_store::AuditChainStatus::Broken { .. }),
+            "verification broke during concurrent appends: {status:?}"
+        );
+    }
+
+    let settled = store.verify_audit_chain(&key, user_id).await.expect("verify settled");
+    assert_eq!(settled.status, octo_store::AuditChainStatus::Intact);
+    assert_eq!(settled.rows_verified, 17);
+}
+
 #[tokio::test]
 async fn wallets_due_for_poll_applies_activity_backoff() {
     let Some(store) = store().await else { return };
