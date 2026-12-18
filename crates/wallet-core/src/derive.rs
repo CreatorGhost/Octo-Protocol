@@ -51,6 +51,13 @@ fn map_mnemonic_error(e: bip39::ErrorKind) -> WalletError {
 /// A BIP39 seed (the 64-byte output of mnemonic + passphrase), zeroized on drop.
 pub struct WalletSeed(Zeroizing<Vec<u8>>);
 
+impl std::fmt::Debug for WalletSeed {
+    /// Redacted: secret material must never reach logs or panic messages.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WalletSeed(<redacted>)")
+    }
+}
+
 impl WalletSeed {
     /// Generate a fresh 12-word mnemonic and return both it and its seed.
     ///
