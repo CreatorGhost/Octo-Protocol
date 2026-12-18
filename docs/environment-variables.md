@@ -33,8 +33,8 @@ This document is the authoritative reference for every environment variable read
 | `ARGON2_PARALLELISM` | Argon2id parallelism (lanes) used for password hashing. Must be a valid integer when set; malformed values abort startup. | `1` | optional | no |
 | `BIND_ADDR` | Address and port the HTTP server listens on. | `0.0.0.0:8080` | optional | no |
 | `RUST_LOG` | `tracing`/`env_logger` filter directive controlling log verbosity. | `info` | optional | no |
-| `PUBLIC_APP_URL` | Public base URL of the web application, used to build links in emails and redirects. | none | optional | no |
-| `PUBLIC_API_URL` | Public base URL of the API, used when constructing absolute URLs. | none | optional | no |
+| `PUBLIC_APP_URL` | Public base URL of the web application, used to build links in emails and redirects. Must be an absolute http(s) URL without `user:password@` or a `#fragment`; startup fails otherwise. | none | optional | no |
+| `PUBLIC_API_URL` | Public base URL of the API, used when constructing absolute URLs. Same rules as `PUBLIC_APP_URL`. | none | optional | no |
 | `RESEND_API_KEY` | API key for the Resend email provider. | none | optional | yes |
 | `EMAIL_FROM_ADDRESS` | From address used for outgoing email. | none | optional | no |
 | `INGEST_INTERVAL_SECS` | Seconds between ingestion polling cycles. Must be an integer `>= 1`; malformed or out-of-range values abort startup. | `5` | optional | no |

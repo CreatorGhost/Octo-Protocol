@@ -673,13 +673,16 @@ impl Config {
         .map_err(anyhow::Error::msg)?;
         let friendbot_url = std::env::var("FRIENDBOT_URL").ok();
 
-        let public_app_url = std::env::var("PUBLIC_APP_URL")
-            .unwrap_or_else(|_| "http://localhost:3000".to_string())
-            .trim_end_matches('/')
-            .to_string();
+        let public_app_url_raw = std::env::var("PUBLIC_APP_URL")
+            .unwrap_or_else(|_| "http://localhost:3000".to_string());
+        check_config::validate_public_url("PUBLIC_APP_URL", &public_app_url_raw)?;
+        let public_app_url = public_app_url_raw.trim_end_matches('/').to_string();
         let public_api_url = std::env::var("PUBLIC_API_URL")
             .ok()
             .filter(|url| !url.trim().is_empty());
+        if let Some(url) = &public_api_url {
+            check_config::validate_public_url("PUBLIC_API_URL", url)?;
+        }
 
         let resend_api_key =
             std::env::var("RESEND_API_KEY").context("RESEND_API_KEY is required")?;
