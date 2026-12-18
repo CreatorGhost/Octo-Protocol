@@ -1629,6 +1629,67 @@ async fn idempotency_key_claims_replays_and_rejects_mismatches() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_idempotency_claims_yield_exactly_one_winner() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("race-{}", Uuid::new_v4().simple());
+
+    let (a, b, c, d) = tokio::join!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a"),
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a"),
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a"),
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a"),
+    );
+    let outcomes = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap()];
+    let winners = outcomes.iter().filter(|o| **o == IdempotencyClaim::Claimed).count();
+    assert_eq!(winners, 1, "exactly one request may run the create: {outcomes:?}");
+    assert!(outcomes.iter().all(|o| matches!(
+        o,
+        IdempotencyClaim::Claimed | IdempotencyClaim::InProgress
+    )));
+}
+
+#[tokio::test]
+async fn expired_response_is_never_replayed_and_expired_claims_cannot_complete() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("expiry-{}", Uuid::new_v4().simple());
+
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+    // Expire the in-flight claim, then let a stale request try to finish it.
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
+        .bind(wallet_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store
+        .complete_idempotency_key(wallet_id, scope, &key, 201, &serde_json::json!({ "id": "stale" }))
+        .await
+        .unwrap();
+    let stored: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT response FROM idempotency_keys WHERE wallet_id = $1 AND key = $2",
+    )
+    .bind(wallet_id)
+    .bind(&key)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(stored.is_none(), "an expired claim must not store a terminal response");
+
+    // The expired row is taken over fresh, so the stale response can never be replayed.
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+}
+
 // ---------------------------------------------------------------------------
 // #491 — Concurrent deposit insert dedup across pool connections
 // ---------------------------------------------------------------------------
