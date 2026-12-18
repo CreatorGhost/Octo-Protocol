@@ -224,8 +224,12 @@ impl CircuitBreaker {
     }
 
     /// Record a successful call. Resets the failure counter and closes the circuit.
+    /// Ignored while open: a call admitted before the trip must not bypass the cool-down.
     pub fn on_success(&self) {
         let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.state, CbState::Open { .. }) {
+            return;
+        }
         inner.consecutive_failures = 0;
         inner.state = CbState::Closed;
     }
@@ -1250,5 +1254,27 @@ mod tests {
         // This probe succeeds
         cb.on_success();
         assert!(cb.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_success_while_open_does_not_bypass_cooldown_or_probe_limit() {
+        let cb = CircuitBreaker::new(2, Duration::from_secs(5));
+
+        cb.on_failure();
+        cb.on_failure();
+        assert!(cb.is_open());
+
+        // A call admitted before the trip reports success late; it must not close the circuit.
+        cb.on_success();
+        assert!(cb.is_open(), "stale success must not close an open circuit");
+        assert_eq!(cb.check(), Err(CircuitError::Open), "cool-down still in force");
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert_eq!(cb.check(), Ok(()), "single probe claimed after cool-down");
+        assert_eq!(
+            cb.check(),
+            Err(CircuitError::Open),
+            "concurrent caller is refused while the probe is in flight"
+        );
     }
 }
