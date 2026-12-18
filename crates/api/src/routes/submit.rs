@@ -244,6 +244,62 @@ pub async fn submit_signed(
     Ok((code, json))
 }
 
+/// Status of one transaction this wallet relayed through `submit-signed` / `withdraw/confirm`.
+#[derive(Debug, Serialize)]
+pub struct SubmissionStatusResponse {
+    /// Lowercase hex transaction hash, as returned when the transaction was submitted.
+    pub stellar_tx_hash: String,
+    /// `pending` (outcome not yet known — it may still land), `confirmed` or `failed`.
+    pub status: String,
+    /// Ledger the transaction closed in, once known.
+    pub ledger: Option<i64>,
+    pub asset_code: String,
+    pub asset_issuer: Option<String>,
+    pub amount_stroops: i64,
+    pub destination_account: Option<String>,
+    /// When Octo first recorded the submission.
+    pub submitted_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A Stellar transaction hash: 64 hex characters. Returned lowercased (what the relay stores).
+fn normalize_tx_hash(raw: &str) -> Option<String> {
+    (raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| raw.to_ascii_lowercase())
+}
+
+/// `GET /v1/wallets/:id/submissions/:hash` — where a transaction this wallet submitted stands.
+///
+/// Read-authorized (login owner or read-scoped API key), so a service that only holds a read key
+/// can poll a submission it did not make. Only withdrawals recorded for **this** wallet are
+/// visible: another wallet's hash and a well-formed hash that was never submitted here both
+/// answer `404`, so the endpoint can't be used to probe other wallets. A non-hex or wrong-length
+/// hash is `400`.
+pub async fn submission_status(
+    State(state): State<AppState>,
+    Path((wallet_id, hash)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Envelope<SubmissionStatusResponse>>> {
+    authorize_wallet(&headers, &state, wallet_id).await?;
+    let hash = normalize_tx_hash(&hash).ok_or_else(|| {
+        ApiError::BadRequest("hash must be a 64-character hexadecimal transaction hash".into())
+    })?;
+    let row = state
+        .store()
+        .get_withdrawal_by_hash(wallet_id, &hash)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    Ok(Envelope::ok(SubmissionStatusResponse {
+        stellar_tx_hash: row.stellar_tx_hash.unwrap_or(hash),
+        status: row.status,
+        ledger: row.ledger,
+        asset_code: row.asset_code,
+        asset_issuer: row.asset_issuer,
+        amount_stroops: row.amount_stroops,
+        destination_account: row.destination_account,
+        submitted_at: row.created_at,
+    }))
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct WithdrawOtpRequest {
     pub transaction_xdr: Option<String>,
@@ -603,6 +659,17 @@ mod tests {
         assert!(!explain_code("op_low_reserve").is_empty());
         assert!(!explain_code("tx_bad_seq").is_empty());
         assert!(!explain_code("unknown_code").contains("unknown_code"));
+    }
+
+    #[test]
+    fn tx_hash_must_be_64_hex_characters_and_is_lowercased() {
+        let upper = "AB".repeat(32);
+        assert_eq!(normalize_tx_hash(&upper), Some("ab".repeat(32)));
+        assert_eq!(normalize_tx_hash(&"0f".repeat(32)), Some("0f".repeat(32)));
+        assert_eq!(normalize_tx_hash(&"a".repeat(63)), None);
+        assert_eq!(normalize_tx_hash(&"a".repeat(65)), None);
+        assert_eq!(normalize_tx_hash(&format!("{}g", "a".repeat(63))), None);
+        assert_eq!(normalize_tx_hash(""), None);
     }
 
     #[test]

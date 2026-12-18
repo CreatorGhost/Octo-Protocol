@@ -328,6 +328,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::addresses::create_addresses_batch),
         )
         .route(
+            "/v1/wallets/:id/addresses/lookup",
+            post(routes::addresses::lookup_addresses),
+        )
+        .route(
             "/v1/wallets/:id/webhooks",
             post(routes::webhooks::create_webhook).get(routes::webhooks::list_webhooks),
         )
@@ -368,6 +372,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/wallets/:id/submit-signed",
             post(routes::submit::submit_signed),
+        )
+        .route(
+            "/v1/wallets/:id/submissions/:hash",
+            get(routes::submit::submission_status),
         )
         .route(
             "/v1/wallets/:id/withdraw/request-otp",

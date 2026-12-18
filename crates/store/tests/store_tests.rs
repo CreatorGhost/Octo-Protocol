@@ -1763,3 +1763,87 @@ async fn purge_expired_tokens_removes_only_expired_rows() {
         "the live token must still be denylisted"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Retention dry run
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn retention_preview_counts_eligible_rows_without_deleting_them() {
+    use octo_store::retention::RetentionConfig;
+
+    let Some(store) = store().await else { return };
+    let cfg = RetentionConfig::default();
+    let user = fresh_user(&store).await;
+    let before = store.preview_retention_sweep(&cfg).await.expect("preview");
+
+    // Three already-expired and one still-live denylist rows.
+    let expired: Vec<String> = (0..3)
+        .map(|_| format!("preview-expired-{}", Uuid::new_v4().simple()))
+        .collect();
+    for hash in &expired {
+        store
+            .denylist_token(hash, user, chrono::Utc::now() - chrono::Duration::hours(1))
+            .await
+            .expect("denylist expired");
+    }
+    let live = format!("preview-live-{}", Uuid::new_v4().simple());
+    store
+        .denylist_token(&live, user, chrono::Utc::now() + chrono::Duration::hours(1))
+        .await
+        .expect("denylist live");
+
+    let after = store.preview_retention_sweep(&cfg).await.expect("preview");
+    let again = store.preview_retention_sweep(&cfg).await.expect("preview");
+
+    assert!(
+        after.denylist_eligible >= before.denylist_eligible + 3,
+        "the three expired rows must be counted (live row must not): {before:?} -> {after:?}"
+    );
+    assert!(
+        again.denylist_eligible >= after.denylist_eligible,
+        "a second preview must not have consumed anything"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM token_denylist WHERE token_hash = ANY($1)")
+        .bind(&expired)
+        .fetch_one(store.pool())
+        .await
+        .expect("count");
+    assert_eq!(rows, 3, "a dry run must not delete anything");
+    assert!(
+        store.is_token_denylisted(&live).await.expect("live check"),
+        "the live row must be untouched"
+    );
+}
+
+#[test]
+fn retention_preview_converts_to_a_comparable_sweep_report() {
+    use octo_store::retention::{RetentionPreview, RetentionReport};
+
+    let preview = RetentionPreview {
+        otps_eligible: 1,
+        denylist_eligible: 2,
+        sessions_eligible: 3,
+        idempotency_keys_eligible: 4,
+        rate_limit_buckets_eligible: 5,
+        webhook_deliveries_eligible: 6,
+    };
+
+    assert_eq!(preview.total_eligible(), 21);
+    assert_eq!(
+        preview.as_sweep_report(),
+        RetentionReport {
+            otps_deleted: 1,
+            denylist_deleted: 2,
+            sessions_deleted: 3,
+            idempotency_keys_deleted: 4,
+            rate_limit_buckets_deleted: 5,
+            webhook_deliveries_deleted: 6,
+        }
+    );
+    assert_eq!(
+        preview.total_eligible(),
+        preview.as_sweep_report().total_deleted()
+    );
+    assert_eq!(RetentionPreview::default().total_eligible(), 0);
+}
