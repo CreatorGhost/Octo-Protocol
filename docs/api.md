@@ -102,7 +102,8 @@ decrypt. Consequently:
 - `GET  /v1/wallets/{id}/transactions.csv` — the same history as an accounting CSV download
   (`text/csv`, `Content-Disposition: attachment`, `Cache-Control: no-store`). Same auth and the
   same filters as the JSON endpoint, but no pagination: rows stream newest first in batches of
-  500, so memory is bounded however long the history is. Columns: `id, created_at, direction,
+  500, so memory is bounded however long the history is. The export only includes rows created
+  before the request started, so rows inserted while it streams never appear in the file. Columns: `id, created_at, direction,
   status, asset_code, asset_issuer, amount_stroops, source_account, destination_account,
   stellar_tx_hash, operation_index, ledger, memo_id, address_id, reference`. Text cells starting
   with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` so spreadsheets never evaluate them.

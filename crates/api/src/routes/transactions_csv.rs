@@ -13,6 +13,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use octo_store::{Store, StoreError, Transaction, TransactionFilter};
 use std::future::Future;
 use uuid::Uuid;
@@ -34,7 +35,8 @@ pub async fn export_transactions_csv(
     // Identical authorization to `list_transactions` (login owner or read-scoped API key).
     authorize_wallet(&headers, &state, id).await?;
     let _ = state.store().get_wallet(id).await?;
-    let filter = f.validate()?;
+    // Pin the export to rows created before now, so inserts made while it streams stay out of it.
+    let filter = pin_to_snapshot(f.validate()?, Utc::now());
 
     // Exports scan the whole history, so cap how often one wallet can start them.
     if !state
@@ -78,6 +80,12 @@ pub async fn export_transactions_csv(
     // Financial records must not linger in shared or browser caches.
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
+}
+
+/// Cap the exclusive upper bound at `as_of`, so the export is a fixed set however long it streams.
+fn pin_to_snapshot(mut filter: TransactionFilter, as_of: DateTime<Utc>) -> TransactionFilter {
+    filter.to = Some(filter.to.map_or(as_of, |to| to.min(as_of)));
+    filter
 }
 
 /// Where the export is: header not yet sent, mid-history after a cursor, or finished.
@@ -191,6 +199,22 @@ mod tests {
             let unquoted = cell.trim_start_matches('"');
             assert!(unquoted.starts_with('\''), "{raw:?} was not neutralised: {cell}");
         }
+    }
+
+    #[test]
+    fn export_is_pinned_to_request_time() {
+        let now = Utc::now();
+        let later = now + chrono::Duration::seconds(60);
+        let earlier = now - chrono::Duration::seconds(60);
+
+        let open = pin_to_snapshot(TransactionFilter::default(), now);
+        assert_eq!(open.to, Some(now));
+
+        let beyond = TransactionFilter { to: Some(later), ..Default::default() };
+        assert_eq!(pin_to_snapshot(beyond, now).to, Some(now));
+
+        let before = TransactionFilter { to: Some(earlier), ..Default::default() };
+        assert_eq!(pin_to_snapshot(before, now).to, Some(earlier));
     }
 
     #[test]
