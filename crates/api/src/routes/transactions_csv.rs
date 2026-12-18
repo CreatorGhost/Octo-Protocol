@@ -13,7 +13,8 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use octo_store::{Store, Transaction, TransactionFilter};
+use octo_store::{Store, StoreError, Transaction, TransactionFilter};
+use std::future::Future;
 use uuid::Uuid;
 
 /// Rows per database round-trip; also the upper bound on rows held in memory at once.
@@ -51,7 +52,17 @@ pub async fn export_transactions_csv(
         ));
     }
 
-    let body = Body::from_stream(csv_stream(state.store().clone(), id, filter));
+    let store = state.store().clone();
+    let page = move |before: Option<Uuid>| {
+        let store = store.clone();
+        let filter = filter.clone();
+        async move {
+            store
+                .list_transactions_page(id, &filter, BATCH_SIZE, before)
+                .await
+        }
+    };
+    let body = Body::from_stream(csv_stream(id, page));
     let mut resp = body.into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -77,27 +88,33 @@ enum Cursor {
 }
 
 /// Lazily yield the header then one CSV chunk per batch; only polled as the client reads.
-fn csv_stream(
-    store: Store,
+///
+/// `page` fetches one keyset batch given the cursor (`None` = first batch).
+fn csv_stream<F, Fut>(
     wallet_id: Uuid,
-    filter: TransactionFilter,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    mut page: F,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
+where
+    F: FnMut(Option<Uuid>) -> Fut,
+    Fut: Future<Output = Result<Vec<Transaction>, StoreError>>,
+{
     futures_util::stream::unfold(Cursor::Start, move |cursor| {
-        let store = store.clone();
-        let filter = filter.clone();
+        // Start the fetch here, not inside the future, so `page` is never borrowed across an await.
+        let fetch = match cursor {
+            Cursor::After(before) => Some(page(before)),
+            Cursor::Start | Cursor::Done => None,
+        };
         async move {
-            let before = match cursor {
-                Cursor::Start => {
-                    let header = Bytes::from_static(HEADER_ROW.as_bytes());
-                    return Some((Ok(header), Cursor::After(None)));
-                }
-                Cursor::After(before) => before,
-                Cursor::Done => return None,
+            let Some(fetch) = fetch else {
+                return match cursor {
+                    Cursor::Start => {
+                        let header = Bytes::from_static(HEADER_ROW.as_bytes());
+                        Some((Ok(header), Cursor::After(None)))
+                    }
+                    _ => None,
+                };
             };
-            let rows = match store
-                .list_transactions_page(wallet_id, &filter, BATCH_SIZE, before)
-                .await
-            {
+            let rows = match fetch.await {
                 Ok(rows) => rows,
                 // Headers are already sent: abort the body so the client sees a broken download,
                 // never a silently truncated file that looks complete.
@@ -187,5 +204,81 @@ mod tests {
         assert_eq!(text_cell("a,b"), "\"a,b\"");
         assert_eq!(text_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(text_cell("=a,b"), "\"'=a,b\"");
+    }
+
+    fn sample_tx() -> Transaction {
+        Transaction {
+            id: Uuid::new_v4(),
+            wallet_id: Uuid::nil(),
+            address_id: None,
+            direction: "deposit".into(),
+            asset_code: "XLM".into(),
+            asset_issuer: None,
+            amount_stroops: 1,
+            source_account: None,
+            destination_account: None,
+            stellar_tx_hash: None,
+            operation_index: None,
+            horizon_op_id: None,
+            ledger: None,
+            memo_id: None,
+            status: "confirmed".into(),
+            reference: None,
+            metadata: serde_json::Value::Null,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Drain the stream into its items.
+    async fn collect(
+        stream: impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>,
+    ) -> Vec<Result<Bytes, std::io::Error>> {
+        futures_util::StreamExt::collect(stream).await
+    }
+
+    #[tokio::test]
+    async fn empty_history_is_header_only() {
+        let items = collect(csv_stream(Uuid::nil(), |_| async { Ok(Vec::new()) })).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_ref().unwrap(), HEADER_ROW.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn short_final_batch_completes_successfully() {
+        let items = collect(csv_stream(Uuid::nil(), |_| async { Ok(vec![sample_tx()]) })).await;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn first_batch_failure_aborts_after_header() {
+        let items = collect(csv_stream(Uuid::nil(), |_| async {
+            Err::<Vec<Transaction>, _>(StoreError::NotFound)
+        }))
+        .await;
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_ok());
+        assert!(items[1].is_err(), "a failed batch must surface as an error, not success");
+    }
+
+    #[tokio::test]
+    async fn late_batch_failure_is_not_reported_as_complete() {
+        // First batch is full, so the stream must continue; the second fetch fails.
+        let mut calls = 0;
+        let page = move |_: Option<Uuid>| {
+            calls += 1;
+            let call = calls;
+            async move {
+                if call == 1 {
+                    Ok((0..BATCH_SIZE).map(|_| sample_tx()).collect::<Vec<Transaction>>())
+                } else {
+                    Err(StoreError::NotFound)
+                }
+            }
+        };
+        let items = collect(csv_stream(Uuid::nil(), page)).await;
+        assert_eq!(items.len(), 3, "header, one full chunk, then the error");
+        assert!(items[1].is_ok());
+        assert!(items[2].is_err());
     }
 }
