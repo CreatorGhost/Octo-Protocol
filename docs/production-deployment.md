@@ -286,6 +286,8 @@ This ensures that:
 
 If you run a single instance and prefer startup migrations, you may set `RUN_MIGRATIONS=true`, but the explicit `--migrate-only` step is still recommended for auditability.
 
+When several replicas do run migrations at startup, only one applies them: the others wait up to 5 minutes for the migration lock. If it is still held after that, the replica fails startup with a "migrations are held by another process" error. Wait for the migrating process to finish, then restart the replica.
+
 ### Migration Safety
 
 - Migrations should be **backward compatible** with the currently running version so that rolling deployments do not break in-flight requests. Use expand/contract patterns for breaking schema changes.
