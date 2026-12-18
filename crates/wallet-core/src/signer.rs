@@ -1767,3 +1767,248 @@ mod tests {
             _ => panic!("unexpected envelope variant"),
         }
     }
+
+/// Transaction-builder vectors for fee and time-bound edges.
+///
+/// The fixtures are public data only: a signed inner payment is produced from the published
+/// SEP-0005 test mnemonic, then its *decoded XDR* is edited to the boundary values below. The
+/// edited envelopes carry stale signatures, which is fine — `parse_inner_v1`,
+/// `compute_inner_tx_hash` and `sign_fee_bump` never verify inner signatures — and no private key
+/// is embedded in any fixture.
+#[cfg(test)]
+mod fee_and_time_bound_edge_vectors {
+    use super::*;
+    use octo_crypto::seal;
+    use std::collections::HashSet;
+    use stellar_base::xdr::{
+        FeeBumpTransactionInnerTx, Preconditions, TransactionEnvelope, TransactionV1Envelope,
+        XDRDeserialize, XDRSerialize,
+    };
+
+    const VECTOR_MNEMONIC: &str =
+        "illness spike retreat truth genius clock brain pass fit cave bargain toe";
+    const DEST: &str = "GBAW5XGWORWVFE2XTJYDTLDHXTY2Q2MO73HYCGB3XMFMQ562Q2W2GJQX";
+    const MASTER_KEY: [u8; 32] = [7u8; 32];
+
+    /// `(min_time, max_time)` pairs covering unbounded, open-ended, inverted and extreme windows.
+    const TIME_BOUND_EDGES: [(u64, u64); 6] = [
+        (0, 0),
+        (0, 1),
+        (1, 1),
+        (0, u64::MAX),
+        (u64::MAX, u64::MAX),
+        (5, 3),
+    ];
+
+    fn sealed_seed() -> SealedSeed {
+        let bytes = bip39::Seed::new(
+            &bip39::Mnemonic::from_phrase(VECTOR_MNEMONIC, bip39::Language::English).unwrap(),
+            "",
+        )
+        .as_bytes()
+        .to_vec();
+        seal(
+            &MASTER_KEY,
+            &bytes,
+            StellarNetwork::Testnet.crypto_context(),
+        )
+        .unwrap()
+    }
+
+    fn signed_inner(sequence: i64) -> String {
+        sign_payment(
+            &MASTER_KEY,
+            &sealed_seed(),
+            StellarNetwork::Testnet,
+            0,
+            &PaymentRequest {
+                destination: DEST,
+                stroops: 100,
+                asset: None,
+                memo: None,
+                memo_id: None,
+                sequence,
+            },
+        )
+        .unwrap()
+        .envelope_xdr
+    }
+
+    /// Re-encode a signed inner envelope after editing its decoded transaction.
+    fn inner_with(edit: impl FnOnce(&mut TransactionV1Envelope)) -> String {
+        let mut env = decode_envelope_strict(&signed_inner(1)).unwrap();
+        match &mut env {
+            TransactionEnvelope::Tx(v1) => edit(v1),
+            _ => panic!("expected a v1 envelope"),
+        }
+        env.xdr_base64().unwrap()
+    }
+
+    fn with_time_bounds(min: u64, max: u64) -> String {
+        inner_with(|v1| match &mut v1.tx.cond {
+            Preconditions::Time(bounds) => {
+                bounds.min_time.0 = min;
+                bounds.max_time.0 = max;
+            }
+            _ => panic!("payment fixtures carry time bounds"),
+        })
+    }
+
+    fn time_bounds_of(v1: &TransactionV1Envelope) -> (u64, u64) {
+        match &v1.tx.cond {
+            Preconditions::Time(bounds) => (bounds.min_time.0, bounds.max_time.0),
+            _ => panic!("expected time bounds"),
+        }
+    }
+
+    fn bump(inner_xdr: &str, fee: i64) -> Result<String, WalletError> {
+        sign_fee_bump(
+            &MASTER_KEY,
+            &sealed_seed(),
+            StellarNetwork::Testnet,
+            0,
+            &FeeBumpRequest {
+                inner_xdr,
+                max_base_fee_stroops: fee,
+            },
+        )
+        .map(|signed| signed.envelope_xdr)
+    }
+
+    fn outer_of(xdr: &str) -> stellar_base::xdr::FeeBumpTransactionEnvelope {
+        match TransactionEnvelope::from_xdr_base64(xdr).unwrap() {
+            TransactionEnvelope::TxFeeBump(outer) => outer,
+            _ => panic!("expected a fee-bump envelope"),
+        }
+    }
+
+    #[test]
+    fn built_payment_charges_exactly_the_minimum_base_fee_for_its_single_operation() {
+        let env = decode_envelope_strict(&signed_inner(1)).unwrap();
+        match env {
+            TransactionEnvelope::Tx(v1) => {
+                assert_eq!(v1.tx.operations.len(), 1);
+                assert_eq!(i64::from(v1.tx.fee), MIN_BASE_FEE.to_i64());
+            }
+            _ => panic!("expected a v1 envelope"),
+        }
+    }
+
+    #[test]
+    fn built_payment_time_bounds_are_a_forward_window_within_the_configured_maximum() {
+        // `STELLAR_TX_MAX_AGE_SECS` is clamped to 1..=86_400 seconds, default 300.
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let env = decode_envelope_strict(&signed_inner(1)).unwrap();
+        let TransactionEnvelope::Tx(v1) = env else {
+            panic!("expected a v1 envelope")
+        };
+        let (min_time, max_time) = time_bounds_of(&v1);
+
+        assert!(min_time <= max_time, "window must not be inverted");
+        assert!(max_time > now.saturating_sub(5), "window must end in the future");
+        assert!(max_time <= now + 86_400 + 5, "window must respect the 24h ceiling");
+    }
+
+    #[test]
+    fn fee_bump_encodes_boundary_fees_verbatim() {
+        let inner = signed_inner(1);
+        for fee in [
+            MIN_BASE_FEE.to_i64(),
+            MIN_BASE_FEE.to_i64() + 1,
+            1_000_000,
+            i64::from(u32::MAX),
+            i64::MAX,
+        ] {
+            let outer = outer_of(&bump(&inner, fee).unwrap_or_else(|e| panic!("fee {fee}: {e:?}")));
+            assert_eq!(outer.tx.fee, fee, "outer fee must equal the requested fee");
+        }
+    }
+
+    #[test]
+    fn fee_bump_rejects_every_sub_minimum_fee_before_it_parses_the_inner_xdr() {
+        // Garbage inner XDR proves the fee floor is checked first (InvalidAmount, not InvalidXdr).
+        for fee in [MIN_BASE_FEE.to_i64() - 1, 1, 0, -1, i64::MIN] {
+            assert!(
+                matches!(bump("not-xdr", fee), Err(WalletError::InvalidAmount)),
+                "fee {fee} must be rejected as InvalidAmount"
+            );
+        }
+        // A valid inner XDR changes nothing: the floor still applies.
+        assert!(matches!(
+            bump(&signed_inner(1), MIN_BASE_FEE.to_i64() - 1),
+            Err(WalletError::InvalidAmount)
+        ));
+    }
+
+    #[test]
+    fn inner_fee_boundaries_survive_the_fee_bump_wrap_and_change_the_inner_hash() {
+        let mut hashes = HashSet::new();
+        for inner_fee in [0u32, 1, 100, u32::MAX] {
+            let inner = inner_with(|v1| v1.tx.fee = inner_fee);
+
+            let wrapped = outer_of(&bump(&inner, 1_000).unwrap());
+            let FeeBumpTransactionInnerTx::Tx(v1) = wrapped.tx.inner_tx;
+            assert_eq!(v1.tx.fee, inner_fee, "inner fee must be preserved byte-for-byte");
+
+            let hash = compute_inner_tx_hash(&inner, StellarNetwork::Testnet).unwrap();
+            assert!(hashes.insert(hash), "inner fee {inner_fee} must yield a distinct hash");
+        }
+    }
+
+    #[test]
+    fn time_bound_edges_pass_through_the_fee_bump_unchanged() {
+        for (min, max) in TIME_BOUND_EDGES {
+            let inner = with_time_bounds(min, max);
+
+            let wrapped = outer_of(&bump(&inner, 200).unwrap());
+            let FeeBumpTransactionInnerTx::Tx(v1) = wrapped.tx.inner_tx;
+
+            assert_eq!(time_bounds_of(&v1), (min, max), "bounds ({min}, {max}) must be preserved");
+        }
+    }
+
+    #[test]
+    fn time_bound_edges_each_produce_a_distinct_deterministic_inner_hash() {
+        let mut hashes = HashSet::new();
+        for (min, max) in TIME_BOUND_EDGES {
+            let inner = with_time_bounds(min, max);
+
+            let first = compute_inner_tx_hash(&inner, StellarNetwork::Testnet).unwrap();
+            let again = compute_inner_tx_hash(&inner, StellarNetwork::Testnet).unwrap();
+
+            assert_eq!(first, again, "hash for ({min}, {max}) must be deterministic");
+            assert!(hashes.insert(first), "bounds ({min}, {max}) must not collide");
+        }
+    }
+
+    #[test]
+    fn time_bound_edges_do_not_change_operation_count_or_sequence() {
+        for (min, max) in TIME_BOUND_EDGES {
+            let inner = with_time_bounds(min, max);
+
+            assert_eq!(inner_operation_count(&inner).unwrap(), 1);
+            assert_eq!(inner_sequence_number(&inner).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn sequence_number_boundaries_round_trip_through_the_inner_accessors() {
+        for sequence in [0i64, 1, i64::MAX - 1, i64::MAX] {
+            let inner = signed_inner(sequence);
+
+            assert_eq!(inner_sequence_number(&inner).unwrap(), sequence);
+        }
+        let negative = inner_with(|v1| v1.tx.seq_num.0 = i64::MIN);
+        assert_eq!(inner_sequence_number(&negative).unwrap(), i64::MIN);
+    }
+
+    #[test]
+    fn network_passphrase_separates_hashes_for_identical_boundary_transactions() {
+        let inner = with_time_bounds(0, u64::MAX);
+
+        let testnet = compute_inner_tx_hash(&inner, StellarNetwork::Testnet).unwrap();
+        let public = compute_inner_tx_hash(&inner, StellarNetwork::Public).unwrap();
+
+        assert_ne!(testnet, public);
+    }
+}
