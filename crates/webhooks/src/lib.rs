@@ -616,4 +616,41 @@ mod tests {
         assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
         assert!(snippet.chars().all(|c| c == 'é'));
     }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_two_byte_char() {
+        // "a" + 1000×"é" is 2001 bytes; the byte-1024 cut falls inside an "é", so it backs off to 1023.
+        let body = format!("a{}", "é".repeat(1000));
+        let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
+        assert_eq!(snippet.len(), 1023);
+        assert!(snippet.starts_with('a') && snippet[1..].chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_three_byte_char() {
+        // 1024 % 3 == 1, so the cut lands one byte into a "€" and must back off to 1023.
+        let snippet = response_snippet("€".repeat(500).as_bytes(), &[]).unwrap();
+        assert_eq!(snippet.len(), 1023);
+        assert!(snippet.chars().all(|c| c == '€'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_four_byte_char() {
+        // Prefix of 2 bytes shifts the cut to 1024 - 2 = 1022 within the 4-byte emoji run.
+        let body = format!("ab{}", "😀".repeat(400));
+        let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
+        assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
+        assert_eq!(snippet.len(), 1022);
+        assert!(snippet.starts_with("ab") && snippet[2..].chars().all(|c| c == '😀'));
+    }
+
+    #[test]
+    fn response_snippet_handles_a_raw_prefix_cut_mid_character() {
+        // The network reader can stop mid-char; the lossy decode must still yield valid UTF-8 within the cap.
+        let raw = "€".repeat(1000);
+        let cut = &raw.as_bytes()[..2048];
+        let snippet = response_snippet(cut, &[]).unwrap();
+        assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
+        assert!(snippet.chars().all(|c| c == '€'));
+    }
 }
