@@ -7,7 +7,9 @@
 
 use crate::auth::{authorize_wallet, authorize_wallet_scope, require_login};
 use crate::error::{internal, ApiError, ApiResult, Envelope};
+use crate::horizon::SubmitResult;
 use crate::json::parse_optional;
+use crate::signing_policy::MIN_BASE_FEE_STROOPS;
 use crate::state::AppState;
 use crate::submit_validation::validate_signed_xdr;
 use axum::body::Bytes;
@@ -16,7 +18,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use octo_wallet_core::compute_inner_tx_hash;
 use serde::{Deserialize, Serialize};
-use crate::signing_policy::MIN_BASE_FEE_STROOPS;
 use uuid::Uuid;
 
 /// Withdrawal-OTP TTL. Matches the signup OTP's 10-minute window.
@@ -66,6 +67,58 @@ fn explain_code(code: &str) -> String {
         }
         "tx_insufficient_fee" => "The network fee was too low; rebuild with a higher fee.".into(),
         other => format!("Transaction failed ({other})."),
+    }
+}
+
+/// What Octo can say about a submission. `Unknown` means the transaction may still settle, so it
+/// must never be reported as failed (a client that treats it as failed may rebuild and double-pay).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    Confirmed { ledger: Option<i64> },
+    Failed { ledger: Option<i64>, reason: String },
+    Unknown,
+}
+
+impl SubmitOutcome {
+    /// Stable public status code: `confirmed`, `failed`, or `pending` (outcome unknown).
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Confirmed { .. } => "confirmed",
+            Self::Failed { .. } => "failed",
+            Self::Unknown => "pending",
+        }
+    }
+
+    /// False only for `Unknown`: a settled answer may be recorded as the final history state.
+    pub fn is_settled(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+/// Classify a Horizon submit call. Only a transport-level error leaves the outcome unknown; a
+/// network rejection (`Ok` with `successful == false`, or a `BadRequest`) is a settled failure.
+pub fn classify_submit(result: Result<SubmitResult, ApiError>) -> SubmitOutcome {
+    match result {
+        Ok(r) if r.successful => SubmitOutcome::Confirmed { ledger: r.ledger },
+        Ok(r) => {
+            let reason = r
+                .operation_codes
+                .iter()
+                .find(|c| c.as_str() != "op_success")
+                .map(|c| explain_code(c))
+                .or_else(|| r.transaction_code.as_deref().map(explain_code))
+                .unwrap_or_else(|| explain_code("tx_failed"));
+            SubmitOutcome::Failed {
+                ledger: r.ledger,
+                reason,
+            }
+        }
+        Err(ApiError::BadRequest(msg)) => SubmitOutcome::Failed {
+            ledger: None,
+            reason: msg,
+        },
+        // Timeout, 5xx, or open circuit: the request may have reached the network.
+        Err(_) => SubmitOutcome::Unknown,
     }
 }
 
@@ -156,39 +209,53 @@ pub async fn relay_signed_transaction(
     // Record the intent as `pending` BEFORE touching Horizon, so a crash after the network
     // accepts the transaction leaves a row the reconciler can resolve by hash.
     if let Some(p) = &payment {
-        record_withdrawal(state, wallet_id, wallet, p, &precomputed_hash, "pending", None).await;
+        record_withdrawal(
+            state,
+            wallet_id,
+            wallet,
+            p,
+            &precomputed_hash,
+            "pending",
+            None,
+        )
+        .await;
     }
 
     let submit = state.horizon().submit_transaction(signed_xdr).await;
+    let hash = match &submit {
+        Ok(r) => r.hash.clone(),
+        Err(_) => precomputed_hash.clone(),
+    };
+    let outcome = classify_submit(submit);
 
-    // `settled == false` means the outcome is unknown (transport error): the transaction may
-    // still have landed, so the row stays `pending` for the reconciler.
-    let (status, hash, detail, settled, ledger) = match submit {
-        Ok(r) if r.successful => ("confirmed", Some(r.hash), None, true, r.ledger),
-        Ok(r) => {
-            let reason = r
-                .operation_codes
-                .iter()
-                .find(|c| c.as_str() != "op_success")
-                .map(|c| explain_code(c))
-                .or_else(|| r.transaction_code.as_deref().map(explain_code));
-            ("failed", Some(r.hash), reason, true, r.ledger)
-        }
-        Err(ApiError::BadRequest(msg)) => {
-            ("failed", Some(precomputed_hash.clone()), Some(msg), true, None)
-        }
-        Err(_) => (
-            "failed",
-            Some(precomputed_hash.clone()),
-            Some("Could not reach the Stellar network — try again.".into()),
-            false,
-            None,
+    // An unknown outcome leaves the row `pending` for the reconciler; only settled outcomes are
+    // written as the history state.
+    if let (Some(p), true) = (&payment, outcome.is_settled()) {
+        let ledger = match &outcome {
+            SubmitOutcome::Confirmed { ledger } | SubmitOutcome::Failed { ledger, .. } => *ledger,
+            SubmitOutcome::Unknown => None,
+        };
+        record_withdrawal(
+            state,
+            wallet_id,
+            wallet,
+            p,
+            &precomputed_hash,
+            outcome.status(),
+            ledger,
+        )
+        .await;
+    }
+
+    let detail = match &outcome {
+        SubmitOutcome::Confirmed { .. } => None,
+        SubmitOutcome::Failed { reason, .. } => Some(reason.clone()),
+        SubmitOutcome::Unknown => Some(
+            "Outcome not yet known: the transaction may still settle. Do not rebuild or resubmit \
+             it; check stellar_tx_hash."
+                .into(),
         ),
     };
-
-    if let (Some(p), true) = (&payment, settled) {
-        record_withdrawal(state, wallet_id, wallet, p, &precomputed_hash, status, ledger).await;
-    }
 
     Ok(RelayOutcome {
         response: SubmitSignedResponse {
@@ -396,7 +463,11 @@ pub async fn withdraw_confirm(
         outcome.asset_code.clone(),
         outcome.destination.clone(),
     );
-    if let (Some(amount), Some(asset), Some(destination)) = (amount, asset, destination) {
+    // No final email while the outcome is unknown: the reconciler settles it later.
+    let settled = outcome.response.status != "pending";
+    if let (true, Some(amount), Some(asset), Some(destination)) =
+        (settled, amount, asset, destination)
+    {
         let body = if outcome.response.status == "confirmed" {
             octo_email::templates::withdrawal_success_email(
                 &amount,
@@ -551,11 +622,77 @@ pub async fn withdraw_estimate(
 }
 
 const WITHDRAW_CONFIRM_RATE_LIMIT_THRESHOLD: u32 = 10;
-const WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+const WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(3600);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn submit_result(successful: bool, op_code: Option<&str>) -> SubmitResult {
+        SubmitResult {
+            hash: "ab".repeat(32),
+            successful,
+            ledger: Some(42),
+            transaction_code: (!successful).then(|| "tx_failed".to_string()),
+            operation_codes: op_code.map(|c| vec![c.to_string()]).unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn classify_submit_table() {
+        let cases: Vec<(&str, Result<SubmitResult, ApiError>, SubmitOutcome)> = vec![
+            (
+                "applied on ledger",
+                Ok(submit_result(true, None)),
+                SubmitOutcome::Confirmed { ledger: Some(42) },
+            ),
+            (
+                "rejected by network with an operation code",
+                Ok(submit_result(false, Some("op_underfunded"))),
+                SubmitOutcome::Failed {
+                    ledger: Some(42),
+                    reason: explain_code("op_underfunded"),
+                },
+            ),
+            (
+                "rejected before reaching the ledger",
+                Err(ApiError::BadRequest(
+                    "transaction rejected by network".into(),
+                )),
+                SubmitOutcome::Failed {
+                    ledger: None,
+                    reason: "transaction rejected by network".into(),
+                },
+            ),
+            (
+                "timeout or 5xx is ambiguous",
+                Err(ApiError::Internal),
+                SubmitOutcome::Unknown,
+            ),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(classify_submit(input), expected, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn public_status_codes_are_stable() {
+        assert_eq!(
+            SubmitOutcome::Confirmed { ledger: None }.status(),
+            "confirmed"
+        );
+        assert_eq!(
+            SubmitOutcome::Failed {
+                ledger: None,
+                reason: String::new()
+            }
+            .status(),
+            "failed"
+        );
+        assert_eq!(SubmitOutcome::Unknown.status(), "pending");
+        assert!(!SubmitOutcome::Unknown.is_settled());
+    }
 
     #[test]
     fn format_amount_strips_trailing_zeros() {
@@ -584,7 +721,10 @@ mod tests {
 
     #[test]
     fn withdraw_confirm_rate_limit_window_is_one_hour() {
-        assert_eq!(WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW, std::time::Duration::from_secs(3600));
+        assert_eq!(
+            WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW,
+            std::time::Duration::from_secs(3600)
+        );
     }
 
     #[test]
