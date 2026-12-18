@@ -149,6 +149,7 @@ Guidelines:
 - If the application is reached directly (no proxy), leave `TRUSTED_PROXY_CIDRS` empty so forwarded headers are ignored.
 - When running multiple instances behind a load balancer, every instance must trust the load balancer's CIDR range.
 - If your proxy adds multiple hops, list every hop's CIDR range.
+- The list is parsed once at startup. Each entry that is not a valid IP or CIDR is logged as a `TRUSTED_PROXY_CIDRS` warning and skipped, so it never widens trust. Check the startup logs after changing this value.
 
 When a request arrives from a trusted proxy, the application uses `X-Forwarded-Proto` to determine the request scheme and `X-Forwarded-For` to determine the client address. Requests from untrusted sources have these headers ignored.
 

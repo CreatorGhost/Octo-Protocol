@@ -300,7 +300,8 @@ fn parse_trusted_proxies(value: &str) -> Vec<(IpAddr, u8)> {
 }
 
 /// Parsed `TRUSTED_PROXY_CIDRS`, read from the environment once per process.
-fn trusted_proxies() -> &'static [(IpAddr, u8)] {
+/// Called eagerly from `AppState` construction so invalid entries are reported at startup.
+pub(crate) fn trusted_proxies() -> &'static [(IpAddr, u8)] {
     static TRUSTED_PROXIES: OnceLock<Vec<(IpAddr, u8)>> = OnceLock::new();
     TRUSTED_PROXIES.get_or_init(|| {
         std::env::var("TRUSTED_PROXY_CIDRS")
@@ -545,6 +546,27 @@ mod tests {
         );
         // An invalid entry must never widen trust.
         assert!(!parsed.iter().any(|cidr| ip_in_cidr("192.0.2.1".parse().unwrap(), *cidr)));
+    }
+
+    #[test]
+    fn parse_cidr_accepts_prefix_boundaries_and_rejects_out_of_range() {
+        assert_eq!(parse_cidr("10.0.0.1/32"), Some(("10.0.0.1".parse().unwrap(), 32)));
+        assert_eq!(parse_cidr("10.0.0.0/0"), Some(("10.0.0.0".parse().unwrap(), 0)));
+        assert_eq!(parse_cidr("10.0.0.1/33"), None);
+        assert_eq!(parse_cidr("2001:db8::1/128"), Some(("2001:db8::1".parse().unwrap(), 128)));
+        assert_eq!(parse_cidr("2001:db8::1/129"), None);
+        assert_eq!(parse_cidr("/8"), None);
+        assert_eq!(parse_cidr("10.0.0.0/"), None);
+        assert_eq!(parse_cidr("10.0.0.0/-1"), None);
+    }
+
+    #[test]
+    fn parse_trusted_proxies_accepts_bare_ips_and_whitespace() {
+        let parsed = parse_trusted_proxies(" 10.0.0.1 ,,  192.168.1.0/24 ");
+        assert_eq!(
+            parsed,
+            vec![("10.0.0.1".parse().unwrap(), 32), ("192.168.1.0".parse().unwrap(), 24)]
+        );
     }
 
     #[test]
