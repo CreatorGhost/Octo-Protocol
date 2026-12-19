@@ -125,16 +125,27 @@ impl Store {
         let otp_grace = chrono::Duration::from_std(cfg.otp_grace)
             .unwrap_or(chrono::Duration::days(7));
 
+        let denylist_grace = chrono::Duration::from_std(cfg.denylist_grace)
+            .unwrap_or(chrono::Duration::zero());
+
+        let session_grace = chrono::Duration::from_std(cfg.session_grace)
+            .unwrap_or(chrono::Duration::days(1));
+
+        let idempotency_grace = chrono::Duration::from_std(cfg.idempotency_grace)
+            .unwrap_or(chrono::Duration::zero());
+
         let webhook_min_age = chrono::Duration::from_std(cfg.webhook_deliveries_min_age)
             .unwrap_or(chrono::Duration::days(30));
 
         let otps_deleted = self.purge_expired_otps(otp_grace).await?;
 
-        let denylist_deleted = self.purge_expired_tokens().await?;
+        let denylist_deleted = self.purge_expired_tokens_older_than(denylist_grace).await?;
 
-        let sessions_deleted = self.purge_expired_sessions().await?;
+        let sessions_deleted = self.purge_expired_sessions_older_than(session_grace).await?;
 
-        let idempotency_keys_deleted = self.purge_expired_idempotency_keys().await?;
+        let idempotency_keys_deleted = self
+            .purge_expired_idempotency_keys_older_than(idempotency_grace)
+            .await?;
 
         let rate_limit_buckets_deleted = self.prune_rate_limit_buckets().await?;
 

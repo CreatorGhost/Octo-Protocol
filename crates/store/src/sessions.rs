@@ -177,7 +177,16 @@ impl Store {
 
     /// Delete sessions that expired more than a day ago (kept briefly for incident review).
     pub async fn purge_expired_sessions(&self) -> Result<u64, StoreError> {
-        let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now() - interval '1 day'")
+        self.purge_expired_sessions_older_than(chrono::Duration::days(1)).await
+    }
+
+    /// Delete sessions whose `expires_at` is more than `grace` in the past.
+    pub async fn purge_expired_sessions_older_than(
+        &self,
+        grace: chrono::Duration,
+    ) -> Result<u64, StoreError> {
+        let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now() - $1")
+            .bind(grace)
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
