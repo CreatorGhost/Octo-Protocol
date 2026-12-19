@@ -75,8 +75,12 @@ server stores only the public account and an opaque, client-encrypted backup blo
 decrypt. Consequently:
 
 - There is **no endpoint that signs a payment for you.** You build and sign locally, then relay.
-- `POST /v1/wallets/:id/withdraw` and `POST /v1/wallets/:id/trustlines` are **`410 Gone`
-  tombstones**. They exist only to give integrators a clear error pointing at `submit-signed`.
+- `POST /v1/wallets/:id/withdraw` is a **`410 Gone` tombstone**. It exists only to give integrators
+  a clear error pointing at `submit-signed`.
+- `POST /v1/wallets/:id/trustlines` returns ChangeTrust **signing info only** (`200`, with
+  `asset_code`, `asset_issuer`, `limit_stroops` as a string, `sequence`, `max_time`,
+  `base_fee_stroops`, `network_passphrase` and `submit_url`). The client signs it and relays the
+  envelope to `submit-signed`. Invalid input returns `400` with `code: "bad_request"`.
 
 ## Wallets
 
