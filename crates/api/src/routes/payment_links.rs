@@ -78,9 +78,11 @@ pub async fn create_payment_link(
 
     // The checkout page sends the payer here after payment: reject anything but http(s),
     // so a merchant cannot turn a link into a javascript:/data: redirect.
-    if let Some(url) = req.redirect_url.as_deref() {
-        validate_redirect_url(url)?;
-    }
+    let redirect_url = req
+        .redirect_url
+        .as_deref()
+        .map(validate_redirect_url)
+        .transpose()?;
 
     let slug = Uuid::new_v4().simple().to_string()[..10].to_string();
     let link = state
@@ -92,7 +94,7 @@ pub async fn create_payment_link(
             name: &name,
             description: req.description.as_deref(),
             image_url: req.image_url.as_deref(),
-            redirect_url: req.redirect_url.as_deref(),
+            redirect_url: redirect_url.as_deref(),
             amount_usdc_stroops: req.amount_usdc_stroops,
         })
         .await?;
@@ -795,25 +797,39 @@ mod tests_issue_252 {
     }
 }
 
-fn validate_redirect_url(url: &str) -> Result<(), ApiError> {
+/// Validate a payer redirect URL and return its canonical form. Empty means "no redirect".
+///
+/// The redirect is sent to payers on the public pay page, so only plain `http(s)` URLs with a
+/// host are accepted: no embedded credentials, no fragment, and no control characters.
+fn validate_redirect_url(url: &str) -> Result<String, ApiError> {
     if url.is_empty() {
-        return Ok(());
+        return Ok(String::new());
     }
-
-    match url::Url::parse(url) {
-        Ok(parsed) => {
-            let scheme = parsed.scheme();
-            if scheme != "http" && scheme != "https" {
-                return Err(ApiError::BadRequest(
-                    "redirect_url must use http:// or https:// scheme".into(),
-                ));
-            }
-            Ok(())
-        }
-        Err(_) => Err(ApiError::BadRequest(
-            "redirect_url must be a valid absolute URL".into(),
-        )),
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ApiError::BadRequest(
+            "redirect_url must not contain whitespace or control characters".into(),
+        ));
     }
+    let parsed = url::Url::parse(url).map_err(|_| {
+        ApiError::BadRequest("redirect_url must be a valid absolute URL".into())
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(ApiError::BadRequest(
+            "redirect_url must use http:// or https:// scheme".into(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(ApiError::BadRequest("redirect_url must include a host".into()));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::BadRequest(
+            "redirect_url must not embed credentials".into(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(ApiError::BadRequest("redirect_url must not contain a fragment".into()));
+    }
+    Ok(parsed.to_string())
 }
 
 #[cfg(test)]
@@ -1013,5 +1029,49 @@ mod tests {
     fn validate_amount_accepts_at_cap_boundary() {
         let amount = MAX_PAYMENT_INTENT_AMOUNT;
         assert!(amount == MAX_PAYMENT_INTENT_AMOUNT);
+    }
+}
+
+#[cfg(test)]
+mod tests_redirect_hardening {
+    use super::validate_redirect_url;
+
+    #[test]
+    fn rejects_unsafe_schemes() {
+        for url in ["javascript:alert(1)", "data:text/html,x", "ftp://example.com", "file:///etc/passwd"] {
+            assert!(validate_redirect_url(url).is_err(), "{url} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_embedded_credentials() {
+        for url in ["https://user@example.com", "https://user:pass@example.com", "https://:pass@example.com"] {
+            assert!(validate_redirect_url(url).is_err(), "{url} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_fragments() {
+        assert!(validate_redirect_url("https://example.com/#top").is_err());
+        assert!(validate_redirect_url("https://example.com/#").is_err());
+    }
+
+    #[test]
+    fn rejects_control_characters_and_whitespace() {
+        for url in ["https://example.com/\n", "https://exa\tmple.com", "https://example.com/ x", " https://example.com"] {
+            assert!(validate_redirect_url(url).is_err(), "{url:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_host() {
+        assert!(validate_redirect_url("https:///path").is_err());
+    }
+
+    #[test]
+    fn stores_canonical_form() {
+        assert_eq!(validate_redirect_url("HTTPS://Example.COM").unwrap(), "https://example.com/");
+        assert_eq!(validate_redirect_url("https://example.com/a?b=1").unwrap(), "https://example.com/a?b=1");
+        assert_eq!(validate_redirect_url("").unwrap(), "");
     }
 }

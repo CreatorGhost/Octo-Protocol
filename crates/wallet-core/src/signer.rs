@@ -475,6 +475,36 @@ pub fn compute_inner_tx_hash(
     Ok(Sha256::digest(&payload_xdr).into())
 }
 
+/// Check that `inner_xdr` carries a signature by `account_g` over the hash for `network`.
+///
+/// A Stellar envelope names no network: the signature binds the network passphrase through the
+/// signed payload. So a transaction signed for another network fails here, before any relay.
+pub fn verify_signed_for_network(
+    inner_xdr: &str,
+    account_g: &str,
+    network: StellarNetwork,
+) -> Result<(), WalletError> {
+    let pk = stellar_strkey::ed25519::PublicKey::from_string(account_g)
+        .map_err(|_| WalletError::InvalidAddress)?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&pk.0)
+        .map_err(|_| WalletError::InvalidAddress)?;
+    let digest = compute_inner_tx_hash(inner_xdr, network)?;
+    let v1 = parse_inner_v1(inner_xdr)?;
+    // Decorated signatures carry the last four bytes of the signer key as a hint.
+    let hint = &pk.0[28..];
+    let ok = v1.signatures.iter().any(|sig| {
+        sig.hint.0.as_slice() == hint
+            && <[u8; 64]>::try_from(sig.signature.0.as_slice())
+                .map(|raw| key.verify_strict(&digest, &ed25519_dalek::Signature::from_bytes(&raw)).is_ok())
+                .unwrap_or(false)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(WalletError::InvalidSignature)
+    }
+}
+
 /// Count the operations in the inner transaction of a fee-bump flow, so callers can size the
 /// flat fee bid ([`FeeBumpRequest::max_base_fee_stroops`]) as
 /// `(operation_count + 1) × base_fee` per Stellar's fee-bump rule (the `+ 1` pays for the
