@@ -117,12 +117,19 @@ impl WebhookSender {
             "event": event.event_type,
             "data": event.data,
         });
-        let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
+        // Fail closed: never sign or send a substitute (e.g. empty) body.
+        let body_bytes = match serde_json::to_vec(&body) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!(error = ?e, "could not serialize webhook body");
+                return 0;
+            }
+        };
 
         let mut delivered = 0;
         for ep in endpoints {
             if !is_safe_url(&ep.url) {
-                tracing::warn!(url = %ep.url, "skipping webhook to unsafe URL");
+                tracing::warn!(endpoint_id = %ep.id, url = %redact_url(&ep.url), "skipping webhook to unsafe URL");
                 let _ = self
                     .store
                     .log_webhook_delivery(ep.id, &event.event_type, &body, "failed", 0, None, None)
@@ -185,7 +192,7 @@ impl WebhookSender {
             Err(_) => {
                 tracing::warn!(
                     endpoint_id = %ep.id,
-                    url = %ep.url,
+                    url = %redact_url(&ep.url),
                     timeout_secs = self.delivery_timeout.as_secs(),
                     "webhook delivery exceeded overall deadline"
                 );
@@ -251,6 +258,18 @@ impl WebhookSender {
 /// Take the last attempt's outcome, tolerating a poisoned lock (logging must still happen).
 fn take_last(last: &Mutex<AttemptOutcome>) -> AttemptOutcome {
     std::mem::take(&mut *last.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Scheme, host and port only: paths and queries often carry tokens, so logs never receive them.
+fn redact_url(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return "<unparseable>".to_owned();
+    };
+    let host = parsed.host_str().unwrap_or("<no-host>");
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
 }
 
 /// Redact `secrets` from a response body and truncate it to [`RESPONSE_SNIPPET_MAX_BYTES`] on a
@@ -374,7 +393,21 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_url, response_snippet, RESPONSE_SNIPPET_MAX_BYTES};
+    use super::{is_safe_url, redact_url, response_snippet, RESPONSE_SNIPPET_MAX_BYTES};
+
+    #[test]
+    fn redact_url_logs_only_scheme_host_and_port() {
+        // Query tokens, path secrets, userinfo and fragments must not reach logs.
+        assert_eq!(
+            redact_url("https://hooks.example.com/services/T0/SECRET?token=abc#frag"),
+            "https://hooks.example.com"
+        );
+        assert_eq!(
+            redact_url("https://user:pass@example.org:8443/x"),
+            "https://example.org:8443"
+        );
+        assert_eq!(redact_url("not a url"), "<unparseable>");
+    }
 
     // --- Standard Public URLs ---
     #[test]
