@@ -114,3 +114,79 @@ pub async fn wallet_body(app: &axum::Router, token: &str, kp: &DalekKeyPair) -> 
     let (challenge, signature) = signed_challenge(app, token, kp).await;
     format!(r#"{{"public_key":"{account}","challenge":"{challenge}","signature":"{signature}"}}"#)
 }
+
+/// State whose Horizon is `horizon_url`, without retries or circuit breaking so each case is
+/// independent. `None` when `DATABASE_URL` is unset.
+pub async fn state_with_horizon(horizon_url: String) -> Option<AppState> {
+    let _ = dotenvy::dotenv();
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let store = octo_store::Store::connect(&url).await.expect("connect");
+    store.migrate().await.expect("migrate");
+    let retry = octo_resilience::RetryPolicy {
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let circuit =
+        octo_resilience::CircuitBreaker::new(u32::MAX, std::time::Duration::from_secs(60));
+    Some(AppState::new_with_resilience(
+        store,
+        [42u8; 32],
+        octo_wallet_core::StellarNetwork::Testnet,
+        horizon_url,
+        None,
+        "http://localhost:3000".into(),
+        octo_email::EmailSender::new_captured(),
+        retry,
+        circuit,
+    ))
+}
+
+/// Send an authenticated request (JSON body optional) and return its status and parsed envelope.
+pub async fn send_json(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<serde_json::Value>,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    let resp = app.clone().oneshot(request).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// Register a non-custodial wallet for `kp` and return its id.
+pub async fn create_wallet(app: &axum::Router, token: &str, kp: &DalekKeyPair) -> String {
+    let body = serde_json::from_str(&wallet_body(app, token, kp).await).unwrap();
+    let (status, json) = send_json(app, "POST", "/v1/wallets", token, Some(body)).await;
+    assert!(status.is_success(), "wallet creation failed: {json}");
+    json["data"]["id"].as_str().unwrap().to_string()
+}
+
+/// Make the mock Horizon answer `GET /accounts/{account}` with `response`.
+pub async fn mock_account(
+    server: &wiremock::MockServer,
+    account: &str,
+    response: wiremock::ResponseTemplate,
+) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(format!("/accounts/{account}")))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+/// Number of requests the mock Horizon received for exactly `path`.
+pub async fn horizon_hits(server: &wiremock::MockServer, path: &str) -> usize {
+    let requests = server.received_requests().await.expect("recording enabled");
+    requests.iter().filter(|r| r.url.path() == path).count()
+}
