@@ -44,7 +44,7 @@ mod client;
 mod error;
 
 pub use client::{
-    CallKind, EvmRpcClient, EvmRpcClientConfig, LogFilter, LogEntry, TransactionReceipt,
+    BlockTag, CallKind, EvmRpcClient, EvmRpcClientConfig, LogFilter, LogEntry, TransactionReceipt,
     DEFAULT_MAX_RESPONSE_BYTES,
 };
 pub use error::EvmRpcError;
