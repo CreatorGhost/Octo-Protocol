@@ -239,7 +239,7 @@ pub fn sign_payment(
 
     let mut builder = Transaction::builder(source, req.sequence, MIN_BASE_FEE)
         .with_time_bounds(configured_time_bounds());
-    
+
     // Apply memo: prefer the new `memo` field, fall back to deprecated `memo_id` for compatibility.
     if let Some(memo_type) = &req.memo {
         match memo_type {
@@ -247,20 +247,22 @@ pub fn sign_payment(
                 if text.len() > 28 {
                     return Err(WalletError::InvalidMemo);
                 }
-                builder = builder.with_memo(Memo::new_text(text).map_err(|_| WalletError::InvalidMemo)?);
+                builder = builder
+                    .with_memo(Memo::new_text(text).map_err(|_| WalletError::InvalidMemo)?);
             }
             MemoType::Id(id) => {
                 builder = builder.with_memo(Memo::new_id(*id));
             }
             MemoType::Hash(hash) => {
-                builder = builder.with_memo(Memo::new_hash(*hash).map_err(|_| WalletError::InvalidMemo)?);
+                builder = builder
+                    .with_memo(Memo::new_hash(*hash).map_err(|_| WalletError::InvalidMemo)?);
             }
         }
     } else if let Some(id) = req.memo_id {
         // Backwards compatibility path
         builder = builder.with_memo(Memo::new_id(id));
     }
-    
+
     let mut tx = builder
         .add_operation(payment)
         .into_transaction()
@@ -521,6 +523,36 @@ pub fn compute_inner_tx_hash(
     Ok(Sha256::digest(&payload_xdr).into())
 }
 
+/// Check that `inner_xdr` carries a signature by `account_g` over the hash for `network`.
+///
+/// A Stellar envelope names no network: the signature binds the network passphrase through the
+/// signed payload. So a transaction signed for another network fails here, before any relay.
+pub fn verify_signed_for_network(
+    inner_xdr: &str,
+    account_g: &str,
+    network: StellarNetwork,
+) -> Result<(), WalletError> {
+    let pk = stellar_strkey::ed25519::PublicKey::from_string(account_g)
+        .map_err(|_| WalletError::InvalidAddress)?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&pk.0)
+        .map_err(|_| WalletError::InvalidAddress)?;
+    let digest = compute_inner_tx_hash(inner_xdr, network)?;
+    let v1 = parse_inner_v1(inner_xdr)?;
+    // Decorated signatures carry the last four bytes of the signer key as a hint.
+    let hint = &pk.0[28..];
+    let ok = v1.signatures.iter().any(|sig| {
+        sig.hint.0.as_slice() == hint
+            && <[u8; 64]>::try_from(sig.signature.0.as_slice())
+                .map(|raw| key.verify_strict(&digest, &ed25519_dalek::Signature::from_bytes(&raw)).is_ok())
+                .unwrap_or(false)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(WalletError::InvalidSignature)
+    }
+}
+
 /// Count the operations in the inner transaction of a fee-bump flow, so callers can size the
 /// flat fee bid ([`FeeBumpRequest::max_base_fee_stroops`]) as
 /// `(operation_count + 1) × base_fee` per Stellar's fee-bump rule (the `+ 1` pays for the
@@ -546,10 +578,11 @@ pub fn decode_envelope_strict(
     use base64::Engine;
     use stellar_base::xdr::{TransactionEnvelope, XDRDeserialize, XDRSerialize};
 
+    let trimmed = b64.trim();
     let raw = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
+        .decode(trimmed)
         .map_err(|_| WalletError::InvalidXdr)?;
-    let env = TransactionEnvelope::from_xdr(&raw).map_err(|_| WalletError::InvalidXdr)?;
+    let env = TransactionEnvelope::from_xdr_base64(trimmed).map_err(|_| WalletError::InvalidXdr)?;
     let encoded = env.xdr_bytes().map_err(|_| WalletError::InvalidXdr)?;
     if encoded.len() != raw.len() {
         return Err(WalletError::InvalidXdr);
@@ -634,11 +667,23 @@ mod tests {
 
     #[test]
     fn parse_accepts_every_canonical_network_string() {
-        assert_eq!(StellarNetwork::parse("mainnet"), Some(StellarNetwork::Public));
-        assert_eq!(StellarNetwork::parse("public"), Some(StellarNetwork::Public));
-        assert_eq!(StellarNetwork::parse("testnet"), Some(StellarNetwork::Testnet));
+        assert_eq!(
+            StellarNetwork::parse("mainnet"),
+            Some(StellarNetwork::Public)
+        );
+        assert_eq!(
+            StellarNetwork::parse("public"),
+            Some(StellarNetwork::Public)
+        );
+        assert_eq!(
+            StellarNetwork::parse("testnet"),
+            Some(StellarNetwork::Testnet)
+        );
         assert_eq!(StellarNetwork::parse("test"), Some(StellarNetwork::Testnet));
-        assert_eq!(StellarNetwork::parse("standalone"), Some(StellarNetwork::Standalone));
+        assert_eq!(
+            StellarNetwork::parse("standalone"),
+            Some(StellarNetwork::Standalone)
+        );
     }
 
     #[test]
@@ -655,6 +700,7 @@ mod tests {
             destination: DEST,
             stroops: 10_000_000, // 1 XLM
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -733,6 +779,7 @@ mod tests {
                 destination: DEST,
                 stroops: bad,
                 asset: None,
+                memo: None,
                 memo_id: None,
                 sequence: 1,
             };
@@ -750,6 +797,7 @@ mod tests {
             destination: "not-an-address",
             stroops: 1,
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -772,6 +820,7 @@ mod tests {
                 destination: DEST,
                 stroops: 1,
                 asset: Some((bad, MASTER_ACCOUNT_0)),
+                memo: None,
                 memo_id: None,
                 sequence: 1,
             };
@@ -789,6 +838,7 @@ mod tests {
             destination: DEST,
             stroops: 1,
             asset: Some(("USDC", MASTER_ACCOUNT_0)),
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -803,6 +853,7 @@ mod tests {
             destination: DEST,
             stroops: 1,
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -825,6 +876,7 @@ mod tests {
             destination: DEST,
             stroops: 1,
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -859,6 +911,7 @@ mod tests {
             destination: DEST,
             stroops: 100,
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -945,6 +998,7 @@ mod tests {
                 destination: DEST,
                 stroops: 1,
                 asset: None,
+                memo: None,
                 memo_id: None,
                 sequence: 1,
             },
@@ -975,6 +1029,7 @@ mod tests {
                 destination: DEST,
                 stroops: 100,
                 asset: None,
+                memo: None,
                 memo_id: None,
                 sequence: 5,
             },
@@ -1004,6 +1059,7 @@ mod tests {
                 destination: DEST,
                 stroops: 100,
                 asset: None,
+                memo: None,
                 memo_id: None,
                 sequence: 5,
             },
@@ -1040,14 +1096,14 @@ mod tests {
                 destination: DEST,
                 stroops: 100,
                 asset: None,
+                memo: None,
                 memo_id: Some(u64::MAX),
                 sequence: 5,
             },
         )
         .unwrap();
         let envelope =
-            stellar_base::xdr::TransactionEnvelope::from_xdr_base64(&signed.envelope_xdr)
-                .unwrap();
+            stellar_base::xdr::TransactionEnvelope::from_xdr_base64(&signed.envelope_xdr).unwrap();
 
         match envelope {
             stellar_base::xdr::TransactionEnvelope::Tx(envelope) => assert!(matches!(
@@ -1066,6 +1122,7 @@ mod tests {
             destination: &muxed,
             stroops: 5,
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: 2,
         };
@@ -1083,6 +1140,7 @@ mod tests {
             destination: DEST,
             stroops: 10_000_000,
             asset: Some(("USDC", DEST)),
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -1111,6 +1169,7 @@ mod tests {
             destination: DEST,
             stroops: 10_000_000,
             asset: Some(("LONGTOKEN", DEST)),
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -1138,6 +1197,7 @@ mod tests {
             destination: DEST,
             stroops: 1,
             asset: Some(("USDC", "not-a-valid-G-address")),
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -1159,6 +1219,7 @@ mod tests {
                 destination: DEST,
                 stroops: 1,
                 asset: Some((bad_code, DEST)),
+                memo: None,
                 memo_id: None,
                 sequence: 1,
             };
@@ -1182,6 +1243,7 @@ mod tests {
             destination: DEST,
             stroops: 1_000_000,
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: seq,
         };
@@ -1540,7 +1602,8 @@ mod tests {
     }
 
     #[test]
-    fn sign_payment_zeroizes_seed_bytes_even_when_the_xdr_construction_step_fails_after_decryption() {
+    fn sign_payment_zeroizes_seed_bytes_even_when_the_xdr_construction_step_fails_after_decryption()
+    {
         let (mk, sealed) = sealed_vector_seed(StellarNetwork::Testnet);
         // An invalid destination triggers an error after seed decryption and derivation,
         // confirming that the decrypted seed wrapped in Zeroizing is dropped and zeroized on error.
@@ -1548,6 +1611,7 @@ mod tests {
             destination: "invalid-destination-address",
             stroops: 10_000_000,
             asset: None,
+            memo: None,
             memo_id: None,
             sequence: 1,
         };
@@ -1566,7 +1630,8 @@ mod tests {
             sequence: 1,
         };
         let res = sign_change_trust(&mk, &sealed, StellarNetwork::Testnet, 0, &req);
-        assert!(matches!(res, Err(WalletError::InvalidAddress)));
+        // The issuer here is valid; it is the over-long asset code that is rejected.
+        assert!(matches!(res, Err(WalletError::InvalidAssetCode)));
     }
 
     #[test]
@@ -1581,7 +1646,6 @@ mod tests {
         let res = sign_fee_bump(&mk, &sealed, StellarNetwork::Testnet, 0x8000_0000, &req);
         assert!(matches!(res, Err(WalletError::InvalidDerivationPath)));
     }
-}
 
     // ── Memo type tests (issue #474) ──────────────────────────────────────────
 
@@ -1608,10 +1672,7 @@ mod tests {
             stellar_base::xdr::TransactionEnvelope::from_xdr_base64(&signed.envelope_xdr).unwrap();
         match envelope {
             stellar_base::xdr::TransactionEnvelope::Tx(e) => {
-                assert!(matches!(
-                    e.tx.memo,
-                    stellar_base::xdr::Memo::Text(_)
-                ));
+                assert!(matches!(e.tx.memo, stellar_base::xdr::Memo::Text(_)));
             }
             _ => panic!("unexpected envelope variant"),
         }
@@ -1622,7 +1683,7 @@ mod tests {
         let (mk, sealed) = sealed_vector_seed(StellarNetwork::Testnet);
         let long_text = "this is way too long for stellar memo";
         assert!(long_text.len() > 28);
-        
+
         let result = sign_payment(
             &mk,
             &sealed,
@@ -1663,12 +1724,10 @@ mod tests {
         let envelope =
             stellar_base::xdr::TransactionEnvelope::from_xdr_base64(&signed.envelope_xdr).unwrap();
         match envelope {
-            stellar_base::xdr::TransactionEnvelope::Tx(e) => {
-                match e.tx.memo {
-                    stellar_base::xdr::Memo::Hash(h) => assert_eq!(h.0, hash),
-                    _ => panic!("expected MEMO_HASH"),
-                }
-            }
+            stellar_base::xdr::TransactionEnvelope::Tx(e) => match e.tx.memo {
+                stellar_base::xdr::Memo::Hash(h) => assert_eq!(h.0, hash),
+                _ => panic!("expected MEMO_HASH"),
+            },
             _ => panic!("unexpected envelope variant"),
         }
     }
@@ -1695,12 +1754,10 @@ mod tests {
         let envelope =
             stellar_base::xdr::TransactionEnvelope::from_xdr_base64(&signed.envelope_xdr).unwrap();
         match envelope {
-            stellar_base::xdr::TransactionEnvelope::Tx(e) => {
-                match e.tx.memo {
-                    stellar_base::xdr::Memo::Id(id) => assert_eq!(id, 12345),
-                    _ => panic!("expected MEMO_ID"),
-                }
-            }
+            stellar_base::xdr::TransactionEnvelope::Tx(e) => match e.tx.memo {
+                stellar_base::xdr::Memo::Id(id) => assert_eq!(id, 12345),
+                _ => panic!("expected MEMO_ID"),
+            },
             _ => panic!("unexpected envelope variant"),
         }
     }
@@ -1728,12 +1785,10 @@ mod tests {
         let envelope =
             stellar_base::xdr::TransactionEnvelope::from_xdr_base64(&signed.envelope_xdr).unwrap();
         match envelope {
-            stellar_base::xdr::TransactionEnvelope::Tx(e) => {
-                match e.tx.memo {
-                    stellar_base::xdr::Memo::Id(id) => assert_eq!(id, 67890),
-                    _ => panic!("expected MEMO_ID"),
-                }
-            }
+            stellar_base::xdr::TransactionEnvelope::Tx(e) => match e.tx.memo {
+                stellar_base::xdr::Memo::Id(id) => assert_eq!(id, 67890),
+                _ => panic!("expected MEMO_ID"),
+            },
             _ => panic!("unexpected envelope variant"),
         }
     }
@@ -1767,3 +1822,4 @@ mod tests {
             _ => panic!("unexpected envelope variant"),
         }
     }
+}

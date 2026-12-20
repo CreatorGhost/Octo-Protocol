@@ -2,8 +2,8 @@
 
 mod common;
 
-use axum::http::{Request, StatusCode};
 use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use octo_api::{build_router, AppState};
 use octo_store::Store;
 use octo_wallet_core::StellarNetwork;
@@ -188,7 +188,11 @@ async fn apikeys_routes_succeed_for_the_true_owner() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "generate_key should succeed for owner");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "generate_key should succeed for owner"
+    );
 
     // get_key should succeed for owner
     let resp = app
@@ -199,7 +203,11 @@ async fn apikeys_routes_succeed_for_the_true_owner() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "get_key should succeed for owner");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "get_key should succeed for owner"
+    );
 
     // delete_key should succeed for owner
     let resp = app
@@ -210,7 +218,13 @@ async fn apikeys_routes_succeed_for_the_true_owner() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "delete_key should succeed for owner");
+    // Every route in this API answers with the standard `Envelope` body, so a successful delete
+    // is 200 with that envelope rather than a bodyless 204.
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "delete_key should succeed for owner"
+    );
 }
 
 #[tokio::test]
@@ -265,7 +279,7 @@ async fn apikeys_delete_twice_records_single_revocation_audit_row() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(count_revocations().await, before + 1);
 
     // Second delete is a no-op and must not add another audit row
@@ -277,7 +291,7 @@ async fn apikeys_delete_twice_records_single_revocation_audit_row() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(count_revocations().await, before + 1);
 }
 
@@ -327,5 +341,9 @@ async fn apikeys_nonexistent_and_unowned_wallet_return_same_error() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "generate_key for unowned wallet should be 404");
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "generate_key for unowned wallet should be 404"
+    );
 }

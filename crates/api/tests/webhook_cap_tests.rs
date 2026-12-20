@@ -2,8 +2,8 @@
 
 mod common;
 
-use axum::http::{Request, StatusCode};
 use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use octo_api::{build_router, AppState};
 use octo_store::Store;
 use octo_wallet_core::StellarNetwork;
@@ -43,6 +43,7 @@ async fn body_json(resp: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).expect("json")
 }
 
+#[allow(dead_code)]
 fn post_auth(uri: &str, token: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
@@ -112,9 +113,9 @@ async fn create_webhook_succeeds_up_to_the_cap() {
     // Create webhooks up to the cap (assume cap is 10)
     for i in 0..10 {
         let webhook_body = serde_json::json!({
-            "endpoint": format!("https://webhook.test/{}", i),
-            "events": ["deposit"]
-        }).to_string();
+            "url": format!("https://webhook.test/{}", i)
+        })
+        .to_string();
         let resp = app
             .clone()
             .oneshot(post_json_auth(
@@ -124,7 +125,12 @@ async fn create_webhook_succeeds_up_to_the_cap() {
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED, "webhook {} should succeed", i);
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "webhook {} should succeed",
+            i
+        );
     }
 }
 
@@ -152,9 +158,9 @@ async fn create_webhook_rejects_once_the_per_wallet_cap_is_reached() {
     // Create webhooks up to the cap (assume cap is 10)
     for i in 0..10 {
         let webhook_body = serde_json::json!({
-            "endpoint": format!("https://webhook.test/{}", i),
-            "events": ["deposit"]
-        }).to_string();
+            "url": format!("https://webhook.test/{}", i)
+        })
+        .to_string();
         let resp = app
             .clone()
             .oneshot(post_json_auth(
@@ -169,9 +175,9 @@ async fn create_webhook_rejects_once_the_per_wallet_cap_is_reached() {
 
     // The 11th webhook should be rejected with 400 BadRequest
     let webhook_body = serde_json::json!({
-        "endpoint": "https://webhook.test/over-cap",
-        "events": ["deposit"]
-    }).to_string();
+        "url": "https://webhook.test/over-cap"
+    })
+    .to_string();
     let resp = app
         .clone()
         .oneshot(post_json_auth(
@@ -181,10 +187,14 @@ async fn create_webhook_rejects_once_the_per_wallet_cap_is_reached() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "webhook cap should be enforced");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "webhook cap should be enforced"
+    );
     let j = body_json(resp).await;
     assert!(
-        j["error"]["message"]
+        j["message"]
             .as_str()
             .unwrap()
             .contains("webhook endpoint limit"),
@@ -217,9 +227,9 @@ async fn delete_webhook_frees_a_slot_under_the_cap() {
     let mut webhook_ids = vec![];
     for i in 0..10 {
         let webhook_body = serde_json::json!({
-            "endpoint": format!("https://webhook.test/{}", i),
-            "events": ["deposit"]
-        }).to_string();
+            "url": format!("https://webhook.test/{}", i)
+        })
+        .to_string();
         let resp = app
             .clone()
             .oneshot(post_json_auth(
@@ -239,9 +249,9 @@ async fn delete_webhook_frees_a_slot_under_the_cap() {
 
     // Verify cap is reached
     let webhook_body = serde_json::json!({
-        "endpoint": "https://webhook.test/over-cap",
-        "events": ["deposit"]
-    }).to_string();
+        "url": "https://webhook.test/over-cap"
+    })
+    .to_string();
     let resp = app
         .clone()
         .oneshot(post_json_auth(
@@ -251,7 +261,11 @@ async fn delete_webhook_frees_a_slot_under_the_cap() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "cap should be reached");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "cap should be reached"
+    );
 
     // Delete the first webhook
     let resp = app
@@ -262,13 +276,13 @@ async fn delete_webhook_frees_a_slot_under_the_cap() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT, "deletion should succeed");
+    assert_eq!(resp.status(), StatusCode::OK, "deletion should succeed");
 
     // Now we should be able to create one more webhook
     let webhook_body = serde_json::json!({
-        "endpoint": "https://webhook.test/new-after-delete",
-        "events": ["deposit"]
-    }).to_string();
+        "url": "https://webhook.test/new-after-delete"
+    })
+    .to_string();
     let resp = app
         .oneshot(post_json_auth(
             &format!("/v1/wallets/{}/webhooks", wallet_id),
@@ -277,5 +291,9 @@ async fn delete_webhook_frees_a_slot_under_the_cap() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED, "new webhook should succeed after deletion");
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "new webhook should succeed after deletion"
+    );
 }

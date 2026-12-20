@@ -1,22 +1,61 @@
 # cargo-audit configuration: https://github.com/rustsec/rustsec/tree/main/cargo-audit
 #
-# Every entry below is a lockfile-only advisory: the crate appears in Cargo.lock but no enabled
-# feature path reaches it, so it is never compiled into the server. Verified with
-# `cargo tree -i <crate> --target all`, which reports no reverse dependency for each.
+# Two kinds of entry live here, and the distinction matters:
 #
-# These are exceptions, not dismissals. Re-check on every dependency bump: if `cargo tree -i`
-# starts returning a path, the crate became reachable and the advisory became real.
+#   1. Lockfile-only — the crate appears in Cargo.lock but no enabled feature path reaches it, so
+#      it is never compiled into the server. Verified with `cargo tree -i <crate> --target all`,
+#      which reports no reverse dependency.
+#   2. Reachable but not exercised — the crate is linked, but the specific vulnerable code path is
+#      not reachable from our call sites. Each one states exactly why, so the claim is checkable.
+#
+# These are exceptions, not dismissals. Re-check on every dependency bump and every toolchain
+# bump: if `cargo tree -i` starts returning a path, or we start calling the named function, the
+# advisory became real. Anything genuinely exercised gets fixed, not listed here — that is why
+# webpki-roots (distrusted emSign intermediates, reached by every outbound HTTPS call) was
+# upgraded to 1.0.10 rather than added below.
+#
+# Several entries below are pinned open by `rust-toolchain.toml` (1.84.1): their fixed versions
+# require a newer rustc, so `cargo update` cannot take them. Revisit when the toolchain moves.
 [advisories]
 ignore = [
+    # --- lockfile-only: no enabled path reaches these ---
+
     # rsa: Marvin timing sidechannel, no fixed version published upstream. Pulled only by sqlx's
     # MySQL auth; we build sqlx with default-features = false and the postgres feature only.
     "RUSTSEC-2023-0071",
 
-    # quinn-proto: remote memory exhaustion over QUIC. No enabled path reaches it, and the fixed
-    # version (>=0.11.15) requires a newer rustc than the pinned 1.84.1 toolchain.
-    "RUSTSEC-2026-0185",
-
     # rkyv: out-of-bounds read validating archives containing Rc/Arc. No enabled path reaches it;
     # the fix (>=0.8.17) is a semver-major bump unavailable under the pinned toolchain.
     "RUSTSEC-2026-0235",
+
+    # libsqlite3-sys: C SQLite CVE-2026-119375. Reached only through sqlx's sqlite driver, which
+    # we do not enable. `cargo tree -i libsqlite3-sys --target all` returns no path.
+    "RUSTSEC-2026-0459",
+
+    # quinn-proto / quinn-udp: a family of QUIC denial-of-service and state-machine advisories.
+    # QUIC arrives via reqwest's optional HTTP/3 support, which we do not enable —
+    # `cargo tree -i quinn-proto --target all` returns no path. We speak HTTP/1.1 and HTTP/2 to
+    # Horizon, Resend, and webhook endpoints.
+    "RUSTSEC-2026-0185",
+    "RUSTSEC-2026-0338",
+    "RUSTSEC-2026-0339",
+    "RUSTSEC-2026-0340",
+    "RUSTSEC-2026-0342",
+    "RUSTSEC-2026-0523",
+    "RUSTSEC-2026-0524",
+    "RUSTSEC-2026-0538",
+
+    # --- linked, but the vulnerable path is not exercised ---
+
+    # curve25519-dalek: arithmetic bug in the AVX-512 backend. That backend is selected at compile
+    # time and requires nightly plus an explicit target-feature opt-in; we build on stable 1.84.1
+    # with no such configuration, so the serial backend is what ships. The fix is a semver-major
+    # 5.x, which ed25519-dalek 2.2.0 does not accept — this cannot be resolved by `cargo update`.
+    # Recheck if the toolchain, the simd feature, or ed25519-dalek's major version changes.
+    "RUSTSEC-2026-0620",
+
+    # url: stack overflow in `Url::origin()` on deeply nested `blob:` URLs. We never call
+    # `origin()` — `is_safe_url` and the redirect validator use `Url::parse` with `scheme()` and
+    # `host()` only. The fix (>=2.5.9) needs a newer rustc than the pinned toolchain.
+    "RUSTSEC-2026-0592",
 ]

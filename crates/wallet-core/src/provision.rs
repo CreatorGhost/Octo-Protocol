@@ -1,67 +1,123 @@
-//! Non-custodial wallet provisioning.
-//!
-//! `wallet-core` is the only crate that ever holds key material. Provisioning therefore
-//! happens entirely client-side: the caller supplies a mnemonic (or entropy) and receives a
-//! [`ProvisionedWallet`] holding the derived public account plus the in-memory seed. Nothing
-//! here persists, transmits, or logs secret material — see `docs/non-custodial-flow.md`.
+//! High-level master-wallet provisioning: generate a seed, derive the master account, and seal
+//! the seed for storage — all in one place so the API never touches raw secret material.
 
-use crate::derive::{WalletSeed, SEP0005_DEFAULT_ACCOUNT};
+use crate::derive::WalletSeed;
 use crate::error::WalletError;
+use crate::signer::StellarNetwork;
+use octo_crypto::{seal, SealedSeed, MASTER_KEY_LEN};
+use stellar_base::crypto::DalekKeyPair;
+use zeroize::Zeroizing;
 
-/// Result of provisioning a wallet locally.
-///
-/// The `seed` is kept in memory only so the caller can sign locally; it is never serialized
-/// (no `Serialize` impl) and is zeroized on drop by [`WalletSeed`].
-#[derive(Debug)]
+/// The result of provisioning a master wallet: the public account, the sealed seed to persist,
+/// and the one-time recovery mnemonic to hand to the operator (out-of-band).
 pub struct ProvisionedWallet {
-    /// Stellar account (`G...`) derived via SEP-0005 for the default account index.
-    pub public_key: String,
-    /// In-memory seed material. Never persist or transmit this value.
-    pub seed: WalletSeed,
+    /// The master account's `G...` address (account index 0).
+    pub account_g: String,
+    /// The AES-256-GCM-sealed seed to store at rest.
+    pub sealed: SealedSeed,
+    /// The BIP39 mnemonic — the backup secret. Show once, never persist in plaintext.
+    pub mnemonic: Zeroizing<String>,
 }
 
-impl ProvisionedWallet {
-    /// Returns the public key without exposing the seed.
-    pub fn public_key(&self) -> &str {
-        &self.public_key
+/// Generate a brand-new master wallet for `network`.
+///
+/// Flow: fresh BIP39 mnemonic → SEP-0005 derive account 0 → `G...`; seal the raw seed under the
+/// network-bound crypto context. The decrypted seed never leaves this function except sealed.
+pub fn provision_wallet(
+    master_key: &[u8; MASTER_KEY_LEN],
+    network: StellarNetwork,
+) -> Result<ProvisionedWallet, WalletError> {
+    let (mnemonic, seed) = WalletSeed::generate();
+    let account_g = master_account_id(&seed)?;
+    let sealed = seal(master_key, seed.as_bytes(), network.crypto_context())?;
+    Ok(ProvisionedWallet {
+        account_g,
+        sealed,
+        mnemonic,
+    })
+}
+
+/// Re-provision from an existing mnemonic and verify its derived account before sealing the seed.
+pub fn import_wallet(
+    master_key: &[u8; MASTER_KEY_LEN],
+    network: StellarNetwork,
+    mnemonic: &str,
+    expected_account_g: &str,
+) -> Result<ProvisionedWallet, WalletError> {
+    let seed = WalletSeed::from_phrase(mnemonic)?;
+    let account_g = master_account_id(&seed)?;
+    if account_g != expected_account_g {
+        return Err(WalletError::MnemonicAccountMismatch);
     }
+    let sealed = seal(master_key, seed.as_bytes(), network.crypto_context())?;
+    Ok(ProvisionedWallet {
+        account_g,
+        sealed,
+        mnemonic: Zeroizing::new(mnemonic.to_string()),
+    })
 }
 
-/// Provisions a wallet from an existing BIP-39 mnemonic phrase.
-///
-/// The phrase is validated and used to derive the SEP-0005 account locally. No network or
-/// server-side seed handling is involved.
-pub fn provision_wallet(mnemonic: &str) -> Result<ProvisionedWallet, WalletError> {
-    let seed = WalletSeed::from_mnemonic(mnemonic)?;
-    let public_key = seed.derive_account(SEP0005_DEFAULT_ACCOUNT)?;
-    Ok(ProvisionedWallet { public_key, seed })
-}
-
-/// Imports a wallet from a BIP-39 mnemonic phrase.
-///
-/// Alias of [`provision_wallet`] kept for callers that frame the operation as an import.
-pub fn import_wallet(mnemonic: &str) -> Result<ProvisionedWallet, WalletError> {
-    provision_wallet(mnemonic)
+/// Derive the `G...` account id for master account 0 from a seed.
+fn master_account_id(seed: &WalletSeed) -> Result<String, WalletError> {
+    let secret = seed.derive_ed25519_secret(0)?;
+    let kp =
+        DalekKeyPair::from_seed_bytes(secret.as_ref()).map_err(|_| WalletError::KeyDerivation)?;
+    Ok(kp.public_key().account_id())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Public BIP-39 test vector (all-zero entropy); never a real key.
-    const TEST_MNEMONIC: &str =
-        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+    use octo_crypto::open;
 
     #[test]
-    fn provision_and_import_agree() {
-        let provisioned = provision_wallet(TEST_MNEMONIC).expect("provision");
-        let imported = import_wallet(TEST_MNEMONIC).expect("import");
-        assert_eq!(provisioned.public_key(), imported.public_key());
-        assert!(provisioned.public_key().starts_with('G'));
+    fn provision_then_reopen_seed_yields_same_account() {
+        let mk = [3u8; 32];
+        let p = provision_wallet(&mk, StellarNetwork::Testnet).unwrap();
+        assert!(p.account_g.starts_with('G'));
+
+        // The sealed seed must open under the same network context and re-derive the same account.
+        let seed_bytes = open(&mk, &p.sealed, StellarNetwork::Testnet.crypto_context()).unwrap();
+        let seed = WalletSeed::from_bytes(seed_bytes.to_vec()).unwrap();
+        assert_eq!(master_account_id(&seed).unwrap(), p.account_g);
     }
 
     #[test]
-    fn rejects_invalid_mnemonic() {
-        assert!(provision_wallet("not a valid mnemonic").is_err());
+    fn import_reproduces_account_from_mnemonic() {
+        let mk = [9u8; 32];
+        let vector = "illness spike retreat truth genius clock brain pass fit cave bargain toe";
+        let p = import_wallet(
+            &mk,
+            StellarNetwork::Testnet,
+            vector,
+            "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6",
+        )
+        .unwrap();
+        assert_eq!(
+            p.account_g,
+            "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6"
+        );
+    }
+
+    #[test]
+    fn import_rejects_a_mnemonic_that_does_not_derive_the_expected_account() {
+        let mk = [9u8; 32];
+        let vector = "illness spike retreat truth genius clock brain pass fit cave bargain toe";
+        let result = import_wallet(
+            &mk,
+            StellarNetwork::Testnet,
+            vector,
+            "GBAW5XGWORWVFE2XTJYDTLDHXTY2Q2MO73HYCGB3XMFMQ562Q2W2GJQX",
+        );
+
+        assert!(matches!(result, Err(WalletError::MnemonicAccountMismatch)));
+    }
+
+    #[test]
+    fn provisioned_wallets_are_unique() {
+        let mk = [1u8; 32];
+        let a = provision_wallet(&mk, StellarNetwork::Testnet).unwrap();
+        let b = provision_wallet(&mk, StellarNetwork::Testnet).unwrap();
+        assert_ne!(a.account_g, b.account_g);
     }
 }

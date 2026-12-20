@@ -109,7 +109,10 @@ mod tests {
         for _ in 0..SAMPLES {
             let otp = generate_otp();
             assert_eq!(otp.len(), 6, "OTP must always be exactly 6 characters");
-            assert!(otp.chars().all(|c| c.is_ascii_digit()), "OTP must only contain digits");
+            assert!(
+                otp.chars().all(|c| c.is_ascii_digit()),
+                "OTP must only contain digits"
+            );
 
             for (pos, ch) in otp.chars().enumerate() {
                 let d = ch.to_digit(10).expect("valid digit") as usize;
@@ -118,9 +121,8 @@ mod tests {
         }
 
         // Each digit at each position has expected frequency 10,000; assert within 8,000..=12,000.
-        for pos in 0..6 {
-            for digit in 0..10 {
-                let count = digit_counts[pos][digit];
+        for (pos, counts) in digit_counts.iter().enumerate() {
+            for (digit, &count) in counts.iter().enumerate() {
                 assert!(
                     (8_000..=12_000).contains(&count),
                     "digit {digit} at position {pos} occurred {count} times (expected ~10,000)"
@@ -131,7 +133,8 @@ mod tests {
 
     // Gross-bug smoke test: duplicate rate across 100k draws in 1M space matches birthday-paradox expectation.
     #[test]
-    fn generate_otp_duplicate_rate_across_a_large_sample_is_consistent_with_true_uniform_randomness() {
+    fn generate_otp_duplicate_rate_across_a_large_sample_is_consistent_with_true_uniform_randomness(
+    ) {
         const SAMPLES: usize = 100_000;
         let mut seen = HashSet::with_capacity(SAMPLES);
 

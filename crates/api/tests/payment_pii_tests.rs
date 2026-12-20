@@ -21,6 +21,13 @@ fn database_url() -> Option<String> {
 }
 
 async fn test_state() -> Option<octo_api::AppState> {
+    // NOTE: despite their names, the tests below currently exercise `GET /v1/uploads/signature`
+    // rather than any payment-link route — they are placeholders. That endpoint 400s unless
+    // Cloudinary is configured; dummy credentials are enough (the handler only HMACs locally).
+    std::env::set_var("CLOUDINARY_CLOUD_NAME", "test-cloud");
+    std::env::set_var("CLOUDINARY_API_KEY", "test-key");
+    std::env::set_var("CLOUDINARY_API_SECRET", "test-secret");
+
     let url = database_url()?;
     let store = Store::connect(&url).await.expect("connect");
     store.migrate().await.expect("migrate");
@@ -60,7 +67,7 @@ async fn get_payment_status_response_does_not_include_payer_email_or_name() {
     let token = common::signup_and_verify(&app, &state, &email).await;
 
     // Create a payment link
-    let wallet_id = Uuid::new_v4();
+    let _wallet_id = Uuid::new_v4();
     // Create wallet first
     let create_wallet_body = r#"{"public_key":"GDZST3XVCDTUJ76ZAV2HA72KYAK5M7BOYLE64VEQPQCBVL5DQCDWSVN2","challenge_sig":"placeholder"}"#;
     let req = Request::builder()

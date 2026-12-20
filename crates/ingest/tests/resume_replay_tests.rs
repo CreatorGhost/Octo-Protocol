@@ -37,12 +37,27 @@ const BASE: &str = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6";
 /// (e.g. include a fresh UUID) — the global `(stellar_tx_hash, operation_index)` unique
 /// constraint means a hardcoded hash silently no-ops via `record_deposit`'s benign-conflict path
 /// on any rerun against a non-wiped DB, rather than erroring loudly.
-fn make_record(id: &str) -> PaymentRecord {
+fn make_record(label: &str) -> PaymentRecord {
+    // `process` decodes this id as a real Horizon TOID and skips anything implausible, so the
+    // fixture has to produce one. Deriving it from `label` keeps a given label mapped to a
+    // stable record (these tests replay the same record repeatedly), while the caller's
+    // per-run suffix in `label` keeps separate runs from colliding on the dedup key.
+    let hash = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        label.hash(&mut hasher);
+        hasher.finish()
+    };
+    // Well under the decoder's plausibility ceiling; 20-bit tx order; 1-based op order.
+    let ledger = (hash % 300_000_000) + 1;
+    let tx_order = ((hash >> 32) & 0xF_FFFF).max(1);
+    let toid = ((ledger << 32) | (tx_order << 12) | 1).to_string();
+
     PaymentRecord {
-        id: id.to_string(),
-        paging_token: id.to_string(),
+        id: toid.clone(),
+        paging_token: toid,
         kind: "payment".into(),
-        transaction_hash: Some(format!("hash-{id}")),
+        transaction_hash: Some(format!("hash-{label}")),
         transaction_successful: true,
         from: Some("Gsender".into()),
         to: Some(BASE.into()),
@@ -58,7 +73,8 @@ fn make_record(id: &str) -> PaymentRecord {
         transaction: Some(TransactionRecord {
             memo_type: None,
             memo: None,
-            ledger: Some(42),
+            // Must match the TOID's ledger, or `process` rejects the record as inconsistent.
+            ledger: Some(ledger as i64),
         }),
     }
 }

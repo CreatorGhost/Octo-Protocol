@@ -8,7 +8,7 @@ mod common;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use octo_api::{build_router, AppState};
 use octo_store::{NewSponsoredTx, Store};
@@ -167,7 +167,22 @@ async fn start_mock_horizon() -> String {
         }))
     }
 
-    let app = Router::new().route("/transactions", post(submit));
+    // The sponsor route pre-flights the master account's sequence before reserving budget, so
+    // the mock has to answer `GET /accounts/:id` too — without it every request is rejected as
+    // "not funded on-chain". Sequence 0 keeps the fixtures' inner tx (sequence 1) ahead of it.
+    async fn account() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "sequence": "0",
+            "balances": [{ "balance": "10000.0000000", "asset_type": "native" }],
+            "subentry_count": 0,
+            "num_sponsoring": 0,
+            "num_sponsored": 0
+        }))
+    }
+
+    let app = Router::new()
+        .route("/transactions", post(submit))
+        .route("/accounts/:account_id", get(account));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock horizon");
@@ -329,8 +344,9 @@ async fn e2e_sponsor_full_flow() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
+    let st = resp.status();
     let json = body_json(resp).await;
+    assert_eq!(st, StatusCode::CREATED, "sponsor failed: {json}");
     let inner_hash = json["data"]["inner_tx_hash"].as_str().unwrap();
 
     let row: (String,) =
@@ -901,7 +917,10 @@ async fn sponsor_rejects_a_max_fee_above_the_per_tx_cap() {
     assert_eq!(resp.status(), StatusCode::OK);
 
     let xdr = random_payment_xdr(&master_g);
-    let body = format!(r#"{{"transaction_xdr":"{xdr}","max_base_fee_stroops":{}}}"#, cap + 1);
+    let body = format!(
+        r#"{{"transaction_xdr":"{xdr}","max_base_fee_stroops":{}}}"#,
+        cap + 1
+    );
     let resp = app
         .oneshot(post_json_auth(
             &format!("/v1/wallets/{wallet_id}/sponsor"),
