@@ -70,4 +70,22 @@ impl StoreError {
         }
         StoreError::Database(err)
     }
+
+    /// Map a raw sqlx error to [`StoreError::Conflict`] when it is a unique-violation or an
+    /// active-key constraint violation, otherwise pass it through. Used by API-key rotation so
+    /// concurrent replacement races surface as a conflict instead of an internal error, without
+    /// ever exposing raw key material.
+    pub(crate) fn from_sqlx_api_key_conflict(err: sqlx::Error) -> Self {
+        if let sqlx::Error::Database(ref dbe) = err {
+            // Postgres unique_violation = SQLSTATE 23505.
+            if dbe.code().as_deref() == Some("23505") {
+                return StoreError::Conflict;
+            }
+            // Postgres check_violation = SQLSTATE 23514, used by the one-active-key invariant.
+            if dbe.code().as_deref() == Some("23514") {
+                return StoreError::Conflict;
+            }
+        }
+        StoreError::Database(err)
+    }
 }
