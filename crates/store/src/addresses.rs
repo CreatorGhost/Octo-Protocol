@@ -193,6 +193,28 @@ impl Store {
         Ok(row)
     }
 
+    /// Bulk form of [`Store::address_by_customer_ref`]: the addresses in `wallet_id` whose
+    /// `customer_ref` is one of `customer_refs`, in no particular order.
+    ///
+    /// Scoped to the wallet exactly like the single lookup, so a reference that exists only on
+    /// another wallet is simply absent from the result. References with no address are omitted;
+    /// callers match results back to their inputs by `customer_ref`. `customer_ref` is unique per
+    /// wallet, so there is at most one row per input. Callers must bound `customer_refs`.
+    pub async fn addresses_by_customer_refs(
+        &self,
+        wallet_id: Uuid,
+        customer_refs: &[String],
+    ) -> Result<Vec<Address>, StoreError> {
+        let rows = sqlx::query_as::<_, Address>(
+            "SELECT * FROM addresses WHERE wallet_id = $1 AND customer_ref = ANY($2)",
+        )
+        .bind(wallet_id)
+        .bind(customer_refs)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     /// Find the address for a given `(wallet_id, muxed_id)`, if any.
     pub async fn address_by_muxed_id(
         &self,
