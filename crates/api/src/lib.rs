@@ -338,6 +338,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::webhooks::list_deliveries),
         )
         .route(
+            "/v1/wallets/:id/webhooks/:endpoint_id/health",
+            get(routes::webhooks::endpoint_health),
+        )
+        .route(
             "/v1/wallets/:id/webhooks/:endpoint_id",
             delete(routes::webhooks::delete_webhook),
         )
