@@ -20,6 +20,12 @@ const ALLOWED_OP_TYPES: &[&str] = &[
     "ChangeTrust",
 ];
 
+/// Longest accepted base64 `transaction_xdr`, checked before decoding so oversized input is cheap to reject.
+pub const MAX_SIGNED_XDR_BASE64_LEN: usize = 8 * 1024;
+
+/// Most operations a client-signed submission may carry (the network allows 100; we accept fewer).
+pub const MAX_OPERATIONS_PER_TX: usize = 10;
+
 /// A recordable summary of the first Payment operation (used for the history row). `None` when
 /// the transaction contains no Payment (e.g. a trustline-only tx).
 #[derive(Debug)]
@@ -48,6 +54,11 @@ pub fn validate_signed_xdr_at(
     wallet_account_g: &str,
     now: i64,
 ) -> Result<Option<PaymentSummary>, ApiError> {
+    if signed_xdr.len() > MAX_SIGNED_XDR_BASE64_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "transaction_xdr exceeds the {MAX_SIGNED_XDR_BASE64_LEN}-byte limit"
+        )));
+    }
     let env = TransactionEnvelope::from_xdr_base64(signed_xdr)
         .map_err(|_| ApiError::BadRequest("transaction_xdr is not valid base64 XDR".into()))?;
 
@@ -72,6 +83,12 @@ pub fn validate_signed_xdr_at(
         return Err(ApiError::BadRequest(
             "transaction source must be this wallet's account".into(),
         ));
+    }
+
+    if v1.tx.operations.len() > MAX_OPERATIONS_PER_TX {
+        return Err(ApiError::BadRequest(format!(
+            "transaction has more than {MAX_OPERATIONS_PER_TX} operations"
+        )));
     }
 
     let max_time = check_time_bounds(&v1.tx.cond, now)?;
@@ -332,6 +349,27 @@ mod tests {
         assert_eq!(s.amount_stroops, 250);
         assert_eq!(s.asset_code, "native");
         assert_eq!(s.asset_issuer, None);
+    }
+
+    #[test]
+    fn rejects_oversized_xdr_before_decoding() {
+        let xdr = "A".repeat(MAX_SIGNED_XDR_BASE64_LEN + 1);
+        let result = validate_signed_xdr(&xdr, WALLET_ACCOUNT);
+        assert!(
+            matches!(result, Err(ApiError::BadRequest(ref m)) if m.contains("byte limit")),
+            "expected size rejection, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_too_many_operations() {
+        let ops = vec![OperationBody::Inflation; MAX_OPERATIONS_PER_TX + 1];
+        let xdr = envelope(ops, WALLET_ACCOUNT, true);
+        let result = validate_signed_xdr(&xdr, WALLET_ACCOUNT);
+        assert!(
+            matches!(result, Err(ApiError::BadRequest(ref m)) if m.contains("operations")),
+            "expected operation-count rejection, got: {result:?}"
+        );
     }
 
     #[test]
