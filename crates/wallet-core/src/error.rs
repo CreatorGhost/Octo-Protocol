@@ -80,6 +80,10 @@ pub enum WalletError {
     #[error("invalid signature")]
     InvalidSignature,
 
+    /// A supplied network passphrase is not the one for the selected Stellar network.
+    #[error("network passphrase does not match the selected network")]
+    NetworkMismatch,
+
     /// The transaction sequence number does not match the account's current chain sequence.
     #[error("stale transaction sequence number")]
     StaleSequence,
@@ -126,6 +130,10 @@ mod tests {
         (WalletError::InvalidXdr, "invalid transaction XDR"),
         (WalletError::InvalidSignature, "invalid signature"),
         (WalletError::StaleSequence, "stale transaction sequence number"),
+        (
+            WalletError::NetworkMismatch,
+            "network passphrase does not match the selected network",
+        ),
     ];
 
     /// Substrings that must never appear in any `WalletError` `Display` message. These cover the
@@ -144,7 +152,7 @@ mod tests {
     #[test]
     fn every_walleterror_variant_has_an_explicit_display_message_containing_no_secret_material() {
         // Guard against a variant being added without an entry in `ALL_VARIANTS`.
-        assert_eq!(ALL_VARIANTS.len(), 17, "update ALL_VARIANTS for new variants");
+        assert_eq!(ALL_VARIANTS.len(), 18, "update ALL_VARIANTS for new variants");
 
         for (error, expected) in ALL_VARIANTS {
             let display = error.to_string();

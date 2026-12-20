@@ -4,8 +4,12 @@ use thiserror::Error;
 /// Errors from sending an email via Resend.
 #[derive(Debug, Error)]
 pub enum EmailError {
+    /// A non-timeout transport failure; the URL is stripped so no request detail reaches logs.
     #[error("request to Resend failed")]
-    Request(#[from] reqwest::Error),
+    Request(reqwest::Error),
+    /// The per-request timeout elapsed — Resend is slow or unreachable, so a retry may succeed.
+    #[error("Resend did not respond in time")]
+    Timeout,
     /// A 4xx validation/auth failure — resending the same payload cannot succeed.
     #[error("Resend rejected the request: {0}")]
     Rejected(String),
@@ -20,8 +24,8 @@ pub enum EmailError {
 impl Retriable for EmailError {
     fn is_retriable(&self) -> bool {
         match self {
-            Self::Request(e) => e.is_timeout() || e.is_connect(),
-            Self::Unavailable(_) => true,
+            Self::Request(e) => e.is_connect(),
+            Self::Timeout | Self::Unavailable(_) => true,
             Self::Rejected(_) | Self::DeadlineExceeded => false,
         }
     }

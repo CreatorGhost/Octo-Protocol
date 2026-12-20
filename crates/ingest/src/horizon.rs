@@ -204,18 +204,24 @@ impl HorizonPayments {
         limit: u32,
     ) -> Result<Vec<PaymentRecord>, HorizonError> {
         let span = tracing::Span::current();
-        let mut url = format!(
-            "{}/accounts/{}/operations?order=asc&limit={}&join=transactions",
+        // Query values are percent-encoded so an opaque cursor cannot alter the request.
+        let base = format!(
+            "{}/accounts/{}/operations",
             self.base_url.trim_end_matches('/'),
-            account_g,
-            limit
+            account_g
         );
+        let mut params = vec![
+            ("order", "asc".to_string()),
+            ("limit", limit.to_string()),
+            ("join", "transactions".to_string()),
+        ];
         if let Some(c) = cursor {
-            url.push_str("&cursor=");
-            url.push_str(c);
+            params.push(("cursor", c.to_string()));
         }
+        let url =
+            reqwest::Url::parse_with_params(&base, &params).map_err(|_| HorizonError::Request)?;
 
-        let result = self.fetch_records::<PaymentRecord>(url).await;
+        let result = self.fetch_records::<PaymentRecord>(url.to_string()).await;
 
         match &result {
             Ok(_) => span.record("outcome", "success"),

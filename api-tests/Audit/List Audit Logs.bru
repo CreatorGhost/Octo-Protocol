@@ -17,10 +17,51 @@ headers {
 params:query {
   category: all
   search: 
+  page: 1
+  page_size: 20
+  start_date: 
+  end_date: 
 }
 
 tests {
   test("should return status 200", function() {
     expect(res.status).to.equal(200);
+  });
+
+  test("should reject oversized search terms", function() {
+    const longSearch = "a".repeat(1000);
+    const res = bru.runRequest({
+      url: `${bru.getEnvVar("base_url")}/v1/audit-logs?search=${longSearch}`,
+      method: "GET",
+      headers: { authorization: `Bearer ${bru.getEnvVar("token")}` }
+    });
+    expect(res.status).to.equal(400);
+  });
+
+  test("should reject control characters in search", function() {
+    const res = bru.runRequest({
+      url: `${bru.getEnvVar("base_url")}/v1/audit-logs?search=foo%00bar`,
+      method: "GET",
+      headers: { authorization: `Bearer ${bru.getEnvVar("token")}` }
+    });
+    expect(res.status).to.equal(400);
+  });
+
+  test("should reject invalid pagination values", function() {
+    const res = bru.runRequest({
+      url: `${bru.getEnvVar("base_url")}/v1/audit-logs?page=0&page_size=10000`,
+      method: "GET",
+      headers: { authorization: `Bearer ${bru.getEnvVar("token")}` }
+    });
+    expect(res.status).to.equal(400);
+  });
+
+  test("should reject invalid date filters", function() {
+    const res = bru.runRequest({
+      url: `${bru.getEnvVar("base_url")}/v1/audit-logs?start_date=not-a-date`,
+      method: "GET",
+      headers: { authorization: `Bearer ${bru.getEnvVar("token")}` }
+    });
+    expect(res.status).to.equal(400);
   });
 }
