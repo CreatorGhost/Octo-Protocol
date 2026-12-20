@@ -11,10 +11,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use octo_crypto::SealedSeed;
 use octo_wallet_core::{
-    compute_inner_tx_hash, inner_sequence_number, sign_fee_bump, sign_fee_bump_with_account_id, FeeBumpRequest,
+    compute_inner_tx_hash, inner_sequence_number, sign_fee_bump, FeeBumpRequest,
 };
-use stellar_base::transaction::MIN_BASE_FEE;
 use serde::{Deserialize, Serialize};
+use stellar_base::transaction::MIN_BASE_FEE;
 use uuid::Uuid;
 
 #[derive(Debug, Default, Deserialize)]

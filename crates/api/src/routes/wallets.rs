@@ -198,9 +198,7 @@ pub async fn wallet_challenge(
         &nonce,
         state.network().passphrase(),
     );
-    Ok(Envelope::ok(ChallengeResponse {
-        challenge,
-    }))
+    Ok(Envelope::ok(ChallengeResponse { challenge }))
 }
 
 #[derive(Debug, Serialize)]
@@ -220,16 +218,19 @@ fn verify_ownership(
         state.jwt_secret(),
         user_id,
         state.network().passphrase(),
+        public_key,
         challenge,
         signature,
         crate::auth::now_secs(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_ownership_for_network(
     secret: &[u8],
     user_id: Uuid,
     expected_network_passphrase: &str,
+    public_key: &str,
     challenge: &str,
     signature: &str,
     now: i64,
@@ -288,14 +289,22 @@ mod challenge_tests {
         let signature = base64::engine::general_purpose::STANDARD
             .encode(keypair.sign(challenge.as_bytes()).to_vec());
 
+        let public_key = keypair.public_key().account_id();
         assert!(verify_ownership_for_network(
-            secret, user_id, network_a, &challenge, &signature, now
+            secret,
+            user_id,
+            network_a,
+            &public_key,
+            &challenge,
+            &signature,
+            now
         )
         .is_ok());
         assert!(verify_ownership_for_network(
             secret,
             user_id,
             StellarNetwork::Public.passphrase(),
+            &public_key,
             &challenge,
             &signature,
             now,
@@ -542,8 +551,8 @@ pub async fn create_gas_tank(
     // Provision a fresh keypair inside wallet-core. The mnemonic is deliberately dropped: the
     // tank is a disposable fee account, recoverable only by re-provisioning.
     let provisioned = octo_wallet_core::provision_wallet(state.sealing_key(), state.network())?;
-    let wallet = state
-        .store()
+    // Writes through the same transaction that holds the row lock, then commits.
+    let wallet = provisioning
         .set_gas_tank(
             &provisioned.account_g,
             &provisioned.sealed.ciphertext,
@@ -794,7 +803,12 @@ pub async fn list_wallets(
     // Fetch limit+1 to detect whether a next page exists.
     let rows = state
         .store()
-        .list_wallets_for_user(user_id, limit + 1, q.before, q.include_archived.unwrap_or(false))
+        .list_wallets_for_user(
+            user_id,
+            limit + 1,
+            q.before,
+            q.include_archived.unwrap_or(false),
+        )
         .await
         .map_err(crate::error::internal)?;
 

@@ -488,17 +488,26 @@ jobs:
       - name: Install scripts dependencies
         run: |
           cd api-tests/scripts && npm ci || npm install
+      # Built as its own step so the readiness wait below times the *server*, not the compile.
+      # Previously `cargo run` was backgrounded and polled for 30s, which a cold cache can never
+      # satisfy — the job reported "octo-server failed to start" while still compiling.
+      - name: Build server
+        run: cargo build -p octo-server --locked
       - name: Run server and Bruno collection
         run: |
-          cargo run -p octo-server &
+          cargo run -p octo-server --locked &
           SERVER_PID=$!
           echo "Waiting for octo-server to be ready..."
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             if curl -sf http://localhost:8080/health > /dev/null 2>&1; then
               echo "octo-server is ready."
               break
             fi
-            if [ "$i" -eq 30 ]; then
+            if ! kill -0 $SERVER_PID 2>/dev/null; then
+              echo "octo-server exited before becoming ready"
+              exit 1
+            fi
+            if [ "$i" -eq 60 ]; then
               echo "octo-server failed to start"
               kill $SERVER_PID 2>/dev/null || true
               exit 1

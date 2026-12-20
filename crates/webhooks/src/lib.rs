@@ -166,6 +166,14 @@ impl WebhookSender {
             "event": event.event_type,
             "data": event.data,
         });
+        // Fail closed: never sign or send a substitute (e.g. empty) body.
+        let body_bytes = match serde_json::to_vec(&body) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!(error = ?e, "could not serialize webhook body");
+                return 0;
+            }
+        };
 
         let mut delivered = 0;
         for ep in endpoints {
@@ -219,7 +227,7 @@ impl WebhookSender {
         kind: SendKind,
     ) -> DeliveryResult {
         if !is_safe_url(&ep.url) {
-            tracing::warn!(url = %ep.url, "skipping webhook to unsafe URL");
+            tracing::warn!(endpoint_id = %ep.id, url = %redact_url(&ep.url), "skipping webhook to unsafe URL");
             return self.log_unsent(ep.id, event_type, body).await;
         }
         let body_bytes = serde_json::to_vec(body).unwrap_or_default();
@@ -298,18 +306,23 @@ impl WebhookSender {
 
         let result = tokio::time::timeout(
             self.delivery_timeout,
-            octo_resilience::execute(&circuit, &policy, CallKind::ReadOnly, move || {
-                attempts_ref.fetch_add(1, Ordering::Relaxed);
-                async move {
-                    let outcome = self.attempt_once(ep, signature_ref, body_bytes).await;
-                    *last_ref.lock().unwrap() = outcome.clone();
-                    if outcome.is_success() {
-                        Ok(outcome)
-                    } else {
-                        Err(outcome)
+            octo_resilience::execute(
+                &circuit,
+                &policy,
+                CallKind::ReadOnly,
+                move || {
+                    attempts_ref.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        let outcome = self.attempt_once(ep, signature_ref, body_bytes).await;
+                        *last_ref.lock().unwrap() = outcome.clone();
+                        if outcome.is_success() {
+                            Ok(outcome)
+                        } else {
+                            Err(outcome)
+                        }
                     }
-                }
-            }),
+                },
+            ),
         )
         .await;
 
@@ -317,10 +330,18 @@ impl WebhookSender {
             Ok(Ok(outcome)) => (status::DELIVERED, outcome),
             Ok(Err(ResilienceError::Exhausted(outcome))) => (failed_status, outcome),
             Ok(Err(ResilienceError::Circuit)) => (failed_status, take_last(&last)),
+            Ok(Err(ResilienceError::Cancelled)) => {
+                tracing::warn!(
+                    endpoint_id = %ep.id,
+                    url = %redact_url(&ep.url),
+                    "webhook delivery cancelled by caller"
+                );
+                (failed_status, take_last(&last))
+            }
             Err(_) => {
                 tracing::warn!(
                     endpoint_id = %ep.id,
-                    url = %ep.url,
+                    url = %redact_url(&ep.url),
                     timeout_secs = self.delivery_timeout.as_secs(),
                     "webhook delivery exceeded overall deadline"
                 );
@@ -365,7 +386,7 @@ impl WebhookSender {
         body_bytes: &[u8],
     ) -> AttemptOutcome {
         if !is_safe_delivery_url(&ep.url).await {
-            tracing::warn!(url = %ep.url, "webhook destination resolved to a non-public address");
+            tracing::warn!(endpoint_id = %ep.id, url = %redact_url(&ep.url), "webhook destination resolved to a non-public address");
             return AttemptOutcome::default();
         }
         let resp = self
@@ -407,7 +428,7 @@ async fn is_safe_delivery_url(url: &str) -> bool {
     if !is_safe_url(url) {
         return false;
     }
-    if std::env::var("OCTO_ALLOW_LOCAL_WEBHOOKS").as_deref() == Ok("1") {
+    if allow_local_webhooks() {
         return true;
     }
     let Ok(parsed) = reqwest::Url::parse(url) else {
@@ -457,6 +478,18 @@ fn take_last(last: &Mutex<AttemptOutcome>) -> AttemptOutcome {
     std::mem::take(&mut *last.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Scheme, host and port only: paths and queries often carry tokens, so logs never receive them.
+fn redact_url(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return "<unparseable>".to_owned();
+    };
+    let host = parsed.host_str().unwrap_or("<no-host>");
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
+}
+
 /// Redact `secrets` from a response body and truncate it to [`RESPONSE_SNIPPET_MAX_BYTES`] on a
 /// char boundary. An endpoint echoing our headers back must never land the signature in the log.
 fn response_snippet(raw: &[u8], secrets: &[&str]) -> Option<String> {
@@ -491,6 +524,12 @@ pub fn is_safe_url(url: &str) -> bool {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return false;
     }
+    // Refuse an empty authority (`http:///host`) before anything parses it: the `url` crate
+    // promotes the first path segment to the host, so the target checked below would not be the
+    // one every HTTP client connects to. Ambiguous input is rejected, not guessed at.
+    if !has_authority(url) {
+        return false;
+    }
     // Dev/test escape hatch: allow loopback/private targets only when explicitly opted in.
     if allow_local_webhooks() {
         return true;
@@ -508,6 +547,15 @@ pub fn is_safe_url(url: &str) -> bool {
         Ok(IpAddr::V6(v6)) => is_public_ipv6(v6),
         Err(_) => is_public_hostname(host),
     }
+}
+
+/// Whether the URL carries a non-empty authority between `://` and the start of the path.
+fn has_authority(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |end| &rest[..end]);
+    !authority.is_empty()
 }
 
 pub fn allow_local_webhooks() -> bool {
@@ -543,16 +591,15 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast())
 }
 
-/// IPv6: an IPv4-mapped address (`::ffff:a.b.c.d`) is judged by its embedded IPv4 — that's what
-/// the socket reaches. Otherwise reject unspecified (`::`), loopback, link-local (fe80::/10),
-/// unique-local (fc00::/7) and multicast.
+/// IPv6: an address embedding an IPv4 one — mapped (`::ffff:a.b.c.d`) or compatible
+/// (`::a.b.c.d`) — is judged by that IPv4, since that's what the socket reaches. Otherwise
+/// reject unspecified (`::`), loopback, link-local (fe80::/10), unique-local (fc00::/7) and
+/// multicast.
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    // `to_ipv4` covers the IPv4-mapped (`::ffff:a.b.c.d`) *and* the deprecated IPv4-compatible
+    // (`::a.b.c.d`) forms; `to_ipv4_mapped` misses the latter, which let `::127.0.0.1` through.
+    if let Some(v4) = ip.to_ipv4() {
         return is_public_ipv4(v4);
-    }
-    // Deprecated IPv4-compatible form (`::a.b.c.d`) is judged by its embedded IPv4 too.
-    if ip.segments()[..6].iter().all(|s| *s == 0) {
-        return ip.to_ipv4().is_some_and(is_public_ipv4);
     }
     let first = ip.segments()[0];
     !(ip.is_unspecified()
@@ -565,7 +612,8 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_safe_url, parse_auto_disable_after, response_snippet, RESPONSE_SNIPPET_MAX_BYTES,
+        is_safe_url, parse_auto_disable_after, redact_url, response_snippet,
+        RESPONSE_SNIPPET_MAX_BYTES,
     };
 
     #[test]
@@ -576,6 +624,20 @@ mod tests {
         assert_eq!(parse_auto_disable_after(Some("-2")), None);
         assert_eq!(parse_auto_disable_after(Some("ten")), None);
         assert_eq!(parse_auto_disable_after(None), None);
+    }
+
+    #[test]
+    fn redact_url_logs_only_scheme_host_and_port() {
+        // Query tokens, path secrets, userinfo and fragments must not reach logs.
+        assert_eq!(
+            redact_url("https://hooks.example.com/services/T0/SECRET?token=abc#frag"),
+            "https://hooks.example.com"
+        );
+        assert_eq!(
+            redact_url("https://user:pass@example.org:8443/x"),
+            "https://example.org:8443"
+        );
+        assert_eq!(redact_url("not a url"), "<unparseable>");
     }
 
     // --- Standard Public URLs ---
@@ -718,7 +780,9 @@ mod tests {
         // The hex spelling reqwest normalises to — previously slipped past the string check.
         assert!(!is_safe_url("http://[::ffff:7f00:1]/hook"));
         assert!(!is_safe_url("http://[::ffff:10.0.0.1]/hook"));
-        assert!(!is_safe_url("http://[::ffff:169.254.169.254]/latest/meta-data"));
+        assert!(!is_safe_url(
+            "http://[::ffff:169.254.169.254]/latest/meta-data"
+        ));
         assert!(!is_safe_url("http://[::ffff:a9fe:a9fe]/latest/meta-data"));
     }
 

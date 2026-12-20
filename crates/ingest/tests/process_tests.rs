@@ -54,18 +54,34 @@ async fn setup() -> Option<(Store, Ingestor, Uuid)> {
     Some((store, ingestor, wallet.id))
 }
 
-fn base_record(id: &str) -> PaymentRecord {
-    // Deposits dedup on the Horizon operation id, which is globally unique and persists in the
-    // DB. A fixed literal here made every one of these tests a `Duplicate` on the second run
-    // against the same database, so they only passed on a fresh DB. Suffix a per-run uuid to
-    // keep them re-runnable while preserving the readable prefix.
-    let id = format!("{id}-{}", Uuid::new_v4().simple());
+/// A syntactically valid, run-unique Horizon operation TOID.
+///
+/// `Ingestor::process` decodes the operation id as a real TOID and skips the record if it does
+/// not yield a plausible `(ledger, tx order, op index)` triple — that id is the dedup key, so a
+/// malformed one is never guessed at. Fixtures therefore cannot use arbitrary strings. The id
+/// also persists in the database, so a fixed value would make every re-run a `Duplicate`;
+/// randomising the ledger keeps these tests repeatable against one database.
+fn unique_toid() -> String {
+    let random = Uuid::new_v4().as_u128() as u64;
+    // Well under the plausibility ceiling the decoder enforces.
+    let ledger = (random % 300_000_000) + 1;
+    // 20-bit transaction order and a 1-based operation order, both non-zero.
+    let tx_order = ((random >> 32) & 0xF_FFFF).max(1);
+    let op_order = 1u64;
+    ((ledger << 32) | (tx_order << 12) | op_order).to_string()
+}
+
+fn base_record(label: &str) -> PaymentRecord {
+    let id = unique_toid();
+    // The transaction hash is the other half of the dedup key, so keep it unique too while
+    // preserving the readable prefix.
+    let tx_hash = format!("hash-{label}-{}", Uuid::new_v4().simple());
     let id = id.as_str();
     PaymentRecord {
         id: id.into(),
         paging_token: id.into(),
         kind: "payment".into(),
-        transaction_hash: Some(format!("hash-{id}")),
+        transaction_hash: Some(tx_hash),
         transaction_successful: true,
         from: Some("Gsender".into()),
         to: Some(BASE.into()),
@@ -132,10 +148,15 @@ async fn deposit_with_memo_id_is_attributed() {
 
     // Sent to the base account with a numeric memo equal to the muxed id.
     let mut rec = base_record("op-memo-1");
+    // The TOID and the transaction must agree on the ledger — `process` rejects a record whose
+    // id says one ledger and whose transaction says another, since that corrupts the dedup key.
+    let ledger = octo_ingest::decode_toid(&rec.id, u32::MAX)
+        .expect("fixture builds a decodable TOID")
+        .ledger;
     rec.transaction = Some(TransactionRecord {
         memo_type: Some("id".into()),
         memo: Some(addr.muxed_id.to_string()),
-        ledger: Some(99),
+        ledger: Some(i64::from(ledger)),
     });
 
     let outcome = ingestor.process(&rec).await.unwrap();

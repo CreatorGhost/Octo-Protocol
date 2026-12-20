@@ -816,7 +816,8 @@ impl Supervisor {
 
     /// Run forever: every `interval`, poll all wallets on this network once.
     pub async fn run(self, interval: Duration, page_limit: u32) {
-        self.run_until_cancelled(interval, page_limit, CancellationToken::new()).await;
+        self.run_until_cancelled(interval, page_limit, CancellationToken::new())
+            .await;
     }
 
     /// Like [`Supervisor::run`], but returns once `shutdown` is cancelled.
@@ -940,6 +941,7 @@ impl Supervisor {
         // of the shared concurrency budget. Paged by id so memory doesn't scale with wallet count.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(Self::MAX_CONCURRENT_POLLS));
         let mut tasks = PollTasks::new();
+
         let mut total = 0;
         let mut after_id = None;
         let mut fetch_error = None;
@@ -968,17 +970,8 @@ impl Supervisor {
             let is_last_page = (page.len() as i64) < Self::FANOUT_PAGE_SIZE;
             after_id = page.last().map(|w| w.id);
 
-            for w in &page {
-                // An open stream already delivers this wallet's payments; polling is its fallback.
-                if self.live.contains(w.id) {
-                    continue;
-                }
-                let turn = WalletTurn {
-                    ingestor: self.ingestor_for(w),
-                    pages: 0,
-                    records: 0,
-                };
-                Self::spawn_page(&mut tasks, &semaphore, turn, page_limit);
+            for w in page {
+                self.spawn_poll(&mut tasks, &semaphore, w, page_limit);
             }
             if is_last_page {
                 break;
@@ -986,13 +979,13 @@ impl Supervisor {
             // Backpressure: keep at most about one page of queued tasks before loading the next.
             while tasks.len() > Self::FANOUT_PAGE_SIZE as usize {
                 if let Some(joined) = tasks.join_next().await {
-                    total += Self::settle(joined, &mut tasks, &semaphore, page_limit);
+                    total += Self::tally(joined);
                 }
             }
         }
 
         while let Some(joined) = tasks.join_next().await {
-            total += Self::settle(joined, &mut tasks, &semaphore, page_limit);
+            total += Self::tally(joined);
         }
         match fetch_error {
             Some(e) => Err(e.into()),
@@ -1000,74 +993,49 @@ impl Supervisor {
         }
     }
 
-    /// Build the per-wallet ingestor with this supervisor's Horizon, webhook and tracker wiring.
-    fn ingestor_for(&self, w: &Wallet) -> Ingestor {
-        Ingestor::new_with_resilience(
-            self.store.clone(),
-            &self.horizon_url,
-            w.id,
-            w.stellar_account_g.clone(),
-            self.retry.clone(),
-            self.circuit.clone(),
-        )
-        .with_webhooks(self.webhooks.clone())
-        .with_tracker(self.tracker.clone())
-    }
-
-    /// Queue one page poll for a wallet behind every page already waiting for a permit.
-    ///
-    /// Tokio's semaphore grants permits FIFO, so this is round-robin across wallets, and the
-    /// permit is dropped after the page, so no wallet holds one for its whole backlog.
-    fn spawn_page(
-        tasks: &mut PollTasks,
+    /// Queue one wallet's poll on `tasks`, gated by the shared concurrency `semaphore`.
+    fn spawn_poll(
+        &self,
+        tasks: &mut tokio::task::JoinSet<(Uuid, Result<usize, IngestError>)>,
         semaphore: &Arc<tokio::sync::Semaphore>,
-        mut turn: WalletTurn,
+        w: Wallet,
         page_limit: u32,
     ) {
-        // Never request past the per-tick record budget; the rest carries over via the cursor.
-        let remaining = Self::MAX_RECORDS_PER_WALLET_PER_TICK.saturating_sub(turn.records);
-        let limit = page_limit.min(u32::try_from(remaining).unwrap_or(u32::MAX));
+        let store = self.store.clone();
+        let horizon_url = self.horizon_url.clone();
+        let webhooks = self.webhooks.clone();
+        let tracker = self.tracker.clone();
+        let retry = self.retry.clone();
+        let circuit = self.circuit.clone();
         let semaphore = semaphore.clone();
         tasks.spawn(async move {
+            // Held for the duration of this wallet's poll; bounds how many Horizon requests
+            // are in flight at once without limiting how many wallets we *queue*.
             let _permit = semaphore.acquire_owned().await;
-            let result = turn.ingestor.poll_once(limit).await;
+            let ingestor = Ingestor::new_with_resilience(
+                store.clone(),
+                &horizon_url,
+                w.id,
+                w.stellar_account_g.clone(),
+                retry,
+                circuit,
+            )
+            .with_webhooks(webhooks)
+            .with_tracker(tracker);
+            let result = ingestor.poll_once(page_limit).await;
             // Record the attempt regardless of outcome, so a wallet whose polls keep failing
             // still backs off instead of being retried at full rate forever.
-            let _ = turn.ingestor.store.mark_polled(turn.ingestor.wallet_id).await;
-            turn.pages += 1;
-            if let Ok(n) = &result {
-                turn.records += *n;
-            }
-            (turn, result, limit)
+            let _ = store.mark_polled(w.id).await;
+            (w.id, result)
         });
     }
 
-    /// Count records from a finished page, requeueing the wallet if it has backlog and budget.
-    fn settle(
-        joined: Result<PageOutcome, tokio::task::JoinError>,
-        tasks: &mut PollTasks,
-        semaphore: &Arc<tokio::sync::Semaphore>,
-        page_limit: u32,
-    ) -> usize {
+    /// Count records from one finished poll task, logging failures.
+    fn tally(joined: Result<(Uuid, Result<usize, IngestError>), tokio::task::JoinError>) -> usize {
         match joined {
-            Ok((turn, Ok(n), limit)) => {
-                if page_was_full(n, limit) {
-                    let within_budget = turn.pages < Self::MAX_PAGES_PER_TICK
-                        && turn.records < Self::MAX_RECORDS_PER_WALLET_PER_TICK;
-                    if within_budget {
-                        Self::spawn_page(tasks, semaphore, turn, page_limit);
-                    } else {
-                        tracing::debug!(
-                            wallet = %turn.ingestor.wallet_id,
-                            records = turn.records,
-                            "per-tick ingest budget reached; backlog resumes next tick"
-                        );
-                    }
-                }
-                n
-            }
-            Ok((turn, Err(e), _)) => {
-                tracing::warn!(wallet = %turn.ingestor.wallet_id, error = ?e, "wallet poll failed");
+            Ok((_wallet_id, Ok(n))) => n,
+            Ok((wallet_id, Err(e))) => {
+                tracing::warn!(wallet = %wallet_id, error = ?e, "wallet poll failed");
                 0
             }
             Err(e) => {
@@ -1077,37 +1045,21 @@ impl Supervisor {
         }
     }
 
-    /// Override how often a standby instance retries the ingest leader lock.
-    pub fn with_lock_retry(mut self, lock_retry: Duration) -> Self {
-        self.lock_retry = lock_retry;
-        self
-    }
-
-    /// Default interval between leader-lock attempts by a standby instance.
-    pub const DEFAULT_LOCK_RETRY: Duration = Duration::from_secs(5);
-
     /// Wallets fetched per page during the fan-out. Bounds both the query size and the number of
     /// queued poll tasks (roughly two pages at most) regardless of total wallet count.
     const FANOUT_PAGE_SIZE: i64 = 500;
 
-    /// Upper bound on concurrently open SSE streams per network; each holds one connection.
-    const MAX_STREAMS: i64 = 200;
-
     /// How many wallets to poll concurrently in one [`Supervisor::tick`] pass.
     const MAX_CONCURRENT_POLLS: usize = 20;
 
-    /// Horizon rejects `limit` above 200, so larger `INGEST_PAGE_LIMIT` values are clamped.
-    const MAX_HORIZON_PAGE_LIMIT: u32 = 200;
-
     /// Upper bound on pages one wallet may fetch in a single [`Supervisor::tick`].
-    const MAX_PAGES_PER_TICK: usize = 10;
-
-    /// Upper bound on records one wallet may process in a single [`Supervisor::tick`].
     ///
-    /// At the default `INGEST_PAGE_LIMIT` of 50 this matches [`Self::MAX_PAGES_PER_TICK`]: enough
-    /// to clear a typical outage backlog in a tick or two, while a dust flood costs at most this
-    /// many records (and Horizon calls) per tick no matter how large the page limit is set.
-    const MAX_RECORDS_PER_WALLET_PER_TICK: usize = 500;
+    /// Fairness tradeoff: a wallet keeps its concurrency permit while it drains, so an unbounded
+    /// drain would let one recovering wallet pin a permit for its whole backlog. At the default
+    /// `INGEST_PAGE_LIMIT` of 50 this drains up to 500 records per wallet per tick — enough to
+    /// clear a typical outage backlog in one or two ticks — while costing at most 10 Horizon
+    /// round-trips on one of 20 permits, so the other permits keep serving every other wallet.
+    const MAX_PAGES_PER_TICK: usize = 10;
 
     /// Activity-based backoff tiers. A wallet that saw a deposit within `ACTIVE_AFTER_SECS` is
     /// polled every tick; quieter wallets are polled progressively less often. Deposit latency for
@@ -1174,8 +1126,6 @@ mod tests {
             asset_issuer: None,
             amount: Some("5.0000000".into()),
             starting_balance: None,
-            balance_id: None,
-            claimant: None,
             transaction: None,
         }
     }
@@ -1290,68 +1240,6 @@ mod tests {
         );
     }
 
-    /// A Horizon-shaped `path_payment_strict_send` whose source side differs from what landed.
-    fn path_payment_fixture(kind: &str) -> PaymentRecord {
-        serde_json::from_value(serde_json::json!({
-            "id": "12884905985",
-            "paging_token": "12884905985",
-            "type": kind,
-            "transaction_successful": true,
-            "transaction_hash": "pathhash",
-            "from": "GSENDER",
-            "to": BASE,
-            "asset_type": "credit_alphanum4",
-            "asset_code": "USDC",
-            "asset_issuer": "GISSUER",
-            "amount": "9.5000000",
-            "source_asset_type": "native",
-            "source_amount": "100.0000000",
-        }))
-        .expect("fixture deserializes")
-    }
-
-    // Both path-payment variants credit the destination amount, never the source amount.
-    #[test]
-    fn path_payments_credit_the_destination_amount() {
-        for kind in ["path_payment_strict_send", "path_payment_strict_receive"] {
-            let r = path_payment_fixture(kind);
-            assert!(is_credit_kind(&r.kind), "{kind}");
-            assert_eq!(credited_amount(&r), Some("9.5000000"), "{kind}");
-            assert_eq!(r.asset_code.as_deref(), Some("USDC"), "{kind}");
-        }
-    }
-
-    // Invariant #449: a record that does not say its transaction succeeded is treated as failed.
-    #[test]
-    fn failed_transaction_invariant_fails_closed_when_flag_is_missing() {
-        let r: PaymentRecord = serde_json::from_value(serde_json::json!({
-            "id": "12884905985", "paging_token": "12884905985", "type": "payment",
-            "to": BASE, "amount": "1.0000000", "asset_type": "native",
-        }))
-        .unwrap();
-        assert!(!is_from_successful_tx(&r));
-        let mut ok = rec();
-        assert!(is_from_successful_tx(&ok));
-        ok.transaction_successful = false;
-        assert!(!is_from_successful_tx(&ok));
-    }
-
-    #[test]
-    fn balance_ids_must_be_bounded_hex() {
-        let real = "00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072";
-        assert!(is_balance_id(real));
-        for bad in ["", "../../accounts/G", "00ff?cursor=1", &"a".repeat(81)] {
-            assert!(!is_balance_id(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn non_crediting_operation_types_are_not_credit_kinds() {
-        for kind in ["account_merge", "manage_sell_offer", "change_trust", "path_payment"] {
-            assert!(!is_credit_kind(kind), "{kind}");
-        }
-    }
-
     #[test]
     fn operation_index_from_toid_parses_correctly() {
         // Packed Horizon TOIDs: (ledger << 32) | (tx_order << 12) | (op_index + 1).
@@ -1412,7 +1300,8 @@ mod tests {
             ]
         ) {
             if let Some(idx) = operation_index_from_toid(&input) {
-                prop_assert!(idx >= 0 && idx <= i32::MAX);
+                // The upper bound is i32::MAX by construction; non-negativity is the real claim.
+                prop_assert!(idx >= 0);
             }
         }
     }

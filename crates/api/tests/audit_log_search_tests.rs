@@ -60,7 +60,7 @@ async fn list_audit_logs_rejects_search_term_over_the_length_cap() {
 
     // Create a search term longer than 100 characters
     let long_search = "a".repeat(101);
-    let uri = format!("/v1/audit-logs?search={}", urlencoding::encode(&long_search));
+    let uri = format!("/v1/audit-logs?search={long_search}");
     let req = get_auth(&uri, &token);
     let resp = app.clone().oneshot(req).await.unwrap();
 
@@ -119,7 +119,7 @@ async fn list_audit_logs_accepts_a_normal_length_search_term() {
 
     // Create a search term within the limit (100 characters or less)
     let normal_search = "login";
-    let uri = format!("/v1/audit-logs?search={}", urlencoding::encode(normal_search));
+    let uri = format!("/v1/audit-logs?search={normal_search}");
     let req = get_auth(&uri, &token);
     let resp = app.clone().oneshot(req).await.unwrap();
 

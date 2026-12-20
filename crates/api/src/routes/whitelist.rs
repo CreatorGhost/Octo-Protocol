@@ -120,6 +120,9 @@ pub async fn list_addresses(
     Ok(Envelope::ok(rows.into_iter().map(Into::into).collect()))
 }
 
+/// Most addresses one wallet may keep on its withdrawal allowlist.
+const MAX_WHITELISTED_ADDRESSES_PER_WALLET: i64 = 50;
+
 #[derive(Debug, Default, Deserialize)]
 pub struct AddWhitelistedAddressRequest {
     pub address: Option<String>,
@@ -151,10 +154,37 @@ pub async fn add_address(
     // spoof another entry in the dashboard. Never log label contents.
     let label = clean_optional("label", req.label.as_deref(), WHITELIST_LABEL_MAX)?;
 
+    // Bound the allowlist per wallet: it is read on every withdrawal, so an unbounded list is a
+    // cheap way for one account to slow every send. Counting then inserting can overshoot by a
+    // request or two under concurrency; the cap is a resource guard, not a security boundary.
+    let existing = state
+        .store()
+        .count_whitelisted_addresses(wallet_id)
+        .await
+        .map_err(internal)?;
+    if existing >= MAX_WHITELISTED_ADDRESSES_PER_WALLET {
+        return Err(ApiError::BadRequest(format!(
+            "whitelisted address limit reached ({MAX_WHITELISTED_ADDRESSES_PER_WALLET} per wallet);              remove one before adding another"
+        )));
+    }
+
     let row = state
         .store()
         .add_whitelisted_address(wallet_id, &base_address, label.as_deref())
         .await?;
+
+    // The allowlist decides where funds may leave to, so every change to it belongs in the
+    // audit trail — the address is the user's own data, not a secret.
+    crate::audit::record(
+        &state,
+        user_id,
+        "added a withdrawal allowlist address",
+        crate::audit::category::ADDRESS,
+        Some(&base_address),
+        &headers,
+    )
+    .await;
+
     let (code, json) = Envelope::created(row.into());
     Ok((code, json))
 }
@@ -171,5 +201,16 @@ pub async fn remove_address(
         .store()
         .remove_whitelisted_address(wallet_id, entry_id)
         .await?;
+
+    crate::audit::record(
+        &state,
+        user_id,
+        "removed a withdrawal allowlist address",
+        crate::audit::category::ADDRESS,
+        Some(&entry_id.to_string()),
+        &headers,
+    )
+    .await;
+
     Ok(Envelope::ok(serde_json::json!({ "removed": true })))
 }

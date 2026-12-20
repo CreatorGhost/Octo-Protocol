@@ -13,11 +13,26 @@ yanked = "deny"
 # evm-rpc client (reqwest/rustls, serde_json) do not introduce a reverse-dependency path to either
 # ignored advisory below. Both exceptions remain scoped to their original crates.
 ignore = [
-    # Reachable via stellar-base, but unmaintained-only with no safe upgrade published. Tracked as
-    # a dependency-replacement task rather than silently accepted forever.
+    # json: reachable via stellar-base, but unmaintained-only with no safe upgrade published.
+    # Tracked as a dependency-replacement task rather than silently accepted forever.
     "RUSTSEC-2022-0081",
-    # Unsoundness in a path we do not exercise: we never call Error::downcast_mut.
+    # anyhow: unsoundness in a path we do not exercise — we never call Error::downcast_mut.
     "RUSTSEC-2026-0190",
+    # unsafe-libyaml: unmaintained. Lockfile-only — `cargo tree -i unsafe-libyaml --target all`
+    # returns no path, so it is never compiled in.
+    "RUSTSEC-2024-0449",
+    # chrono: unmaintained advisory, not a vulnerability. It is a direct dependency across api,
+    # store and webhooks and is also what sqlx hands back for TIMESTAMPTZ columns, so swapping it
+    # out is a migration of its own. No exploitable defect is claimed; tracked separately.
+    "RUSTSEC-2026-0543",
+    # curve25519-dalek: AVX-512 backend arithmetic bug. That backend needs nightly plus an
+    # explicit target-feature opt-in; we build on stable 1.84.1, so the serial backend ships.
+    # The fix is a semver-major 5.x that ed25519-dalek 2.2.0 will not take.
+    "RUSTSEC-2026-0620",
+    # url: stack overflow in `Url::origin()` on nested `blob:` URLs. We never call `origin()` —
+    # is_safe_url and the redirect validator use `Url::parse` with `scheme()`/`host()` only.
+    # The fix (>=2.5.9) requires a newer rustc than the pinned toolchain.
+    "RUSTSEC-2026-0592",
 ]
 
 [licenses]

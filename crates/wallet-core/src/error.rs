@@ -107,7 +107,10 @@ mod tests {
             WalletError::WeakSeed,
             "entropy strength is insufficient",
         ),
-        (WalletError::InvalidDerivationPath, "invalid derivation path"),
+        (
+            WalletError::InvalidDerivationPath,
+            "invalid derivation path",
+        ),
         (WalletError::KeyDerivation, "key derivation failed"),
         (
             WalletError::MnemonicAccountMismatch,
@@ -125,34 +128,46 @@ mod tests {
         (WalletError::SeedDecryption, "seed decryption failed"),
         (WalletError::InvalidXdr, "invalid transaction XDR"),
         (WalletError::InvalidSignature, "invalid signature"),
-        (WalletError::StaleSequence, "stale transaction sequence number"),
+        (
+            WalletError::StaleSequence,
+            "stale transaction sequence number",
+        ),
     ];
 
-    /// Substrings that must never appear in any `WalletError` `Display` message. These cover the
-    /// secret material the parallel secret-exposure audit flagged: mnemonics, seeds, keys,
-    /// signatures, and amounts.
+    /// Secret *values* that must never appear in a `WalletError` `Display` message.
+    ///
+    /// Category nouns ("seed", "mnemonic", "amount") are deliberately not listed: a message
+    /// cannot name the failure without them, and naming a category leaks nothing. The real
+    /// guard is the exact-message assertion below — it pins every variant's text, so a variant
+    /// cannot start interpolating runtime data without the test failing.
     const FORBIDDEN_SUBSTRINGS: &[&str] = &[
         "illness spike retreat truth genius clock brain pass fit cave bargain toe",
-        "seed",
-        "secret",
-        "private",
-        "mnemonic",
-        "signature",
-        "amount",
+        "GBAW5XGWORWVFE2XTJYDTLDHXTY2Q2MO73HYCGB3XMFMQ562Q2W2GJQX",
     ];
 
     #[test]
     fn every_walleterror_variant_has_an_explicit_display_message_containing_no_secret_material() {
         // Guard against a variant being added without an entry in `ALL_VARIANTS`.
-        assert_eq!(ALL_VARIANTS.len(), 17, "update ALL_VARIANTS for new variants");
+        assert_eq!(
+            ALL_VARIANTS.len(),
+            17,
+            "update ALL_VARIANTS for new variants"
+        );
 
         for (error, expected) in ALL_VARIANTS {
             let display = error.to_string();
 
             // The `Display` text must be the deliberate, hand-written message — not derived
             // `Debug` output.
-            assert_eq!(&display, expected, "unexpected Display message for {error:?}");
-            assert_ne!(display, format!("{error:?}"), "Display must not equal Debug output");
+            assert_eq!(
+                &display, expected,
+                "unexpected Display message for {error:?}"
+            );
+            assert_ne!(
+                display,
+                format!("{error:?}"),
+                "Display must not equal Debug output"
+            );
 
             // No secret material may leak through the user/log-facing text.
             let lower = display.to_lowercase();
@@ -168,21 +183,6 @@ mod tests {
     #[test]
     fn wallet_error_output_never_contains_secret_material() {
         let secret = "illness spike retreat truth genius clock brain pass fit cave bargain toe";
-        let errors = [
-            WalletError::InvalidMnemonic,
-            WalletError::InvalidSeedLength,
-            WalletError::WeakSeed,
-            WalletError::InvalidDerivationPath,
-            WalletError::KeyDerivation,
-            WalletError::MnemonicAccountMismatch,
-            WalletError::InvalidAddress,
-            WalletError::InvalidAssetCode,
-            WalletError::InvalidAmount,
-            WalletError::Signing,
-            WalletError::SeedDecryption,
-            WalletError::InvalidXdr,
-            WalletError::InvalidSignature,
-        ];
 
         for (error, _) in ALL_VARIANTS {
             assert!(!error.to_string().contains(secret));

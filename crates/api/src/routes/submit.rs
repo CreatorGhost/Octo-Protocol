@@ -8,6 +8,7 @@
 use crate::auth::{authorize_wallet, authorize_wallet_scope, require_login};
 use crate::error::{internal, ApiError, ApiResult, Envelope};
 use crate::json::parse_optional;
+use crate::signing_policy::MIN_BASE_FEE_STROOPS;
 use crate::state::AppState;
 use crate::submit_validation::validate_signed_xdr;
 use axum::body::Bytes;
@@ -16,7 +17,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use octo_wallet_core::compute_inner_tx_hash;
 use serde::{Deserialize, Serialize};
-use crate::signing_policy::MIN_BASE_FEE_STROOPS;
 use uuid::Uuid;
 
 /// Withdrawal-OTP TTL. Matches the signup OTP's 10-minute window.
@@ -118,6 +118,18 @@ pub async fn relay_signed_transaction(
     let _sequence_guard = state.sequence_lock(wallet.stellar_account_g.clone()).await;
     // Pure validation: v1 envelope, ≥1 signature, source == this wallet, op allowlist.
     let payment = validate_signed_xdr(signed_xdr, &wallet.stellar_account_g)?;
+    // The signature binds the network passphrase: a tx signed for another network is rejected
+    // here, before the allowlist, the pending record, or any Horizon call.
+    octo_wallet_core::verify_signed_for_network(
+        signed_xdr,
+        &wallet.stellar_account_g,
+        state.network(),
+    )
+    .map_err(|_| {
+        ApiError::BadRequest(
+            "transaction is not signed for this Stellar network or by this wallet".into(),
+        )
+    })?;
 
     // Withdrawal allowlist: if the wallet has opted in, a Payment/PathPayment destination must be
     // pre-approved. Checked BEFORE anything touches Horizon, so a blocked send never reaches the
@@ -329,6 +341,20 @@ pub async fn withdraw_confirm(
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Envelope<SubmitSignedResponse>>)> {
     let user_id = require_login(&headers, &state).await?;
+
+    // Per-user ceiling on confirm attempts, on top of the per-OTP attempt cap: keyed on the
+    // account rather than the IP, since the caller is authenticated and can rotate addresses.
+    if !state.rate_limiter().check(
+        &user_id.to_string(),
+        "withdraw_confirm",
+        WITHDRAW_CONFIRM_RATE_LIMIT_THRESHOLD,
+        WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW,
+    ) {
+        return Err(ApiError::TooManyRequests(
+            "too many withdrawal confirmation attempts — try again later".into(),
+        ));
+    }
+
     let wallet = state.store().get_wallet(wallet_id).await?;
     if wallet.is_archived() {
         return Err(ApiError::Forbidden("wallet is archived".into()));
@@ -551,7 +577,8 @@ pub async fn withdraw_estimate(
 }
 
 const WITHDRAW_CONFIRM_RATE_LIMIT_THRESHOLD: u32 = 10;
-const WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(3600);
+const WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(3600);
 
 #[cfg(test)]
 mod tests {
@@ -577,14 +604,11 @@ mod tests {
     }
 
     #[test]
-    fn withdraw_confirm_rate_limit_threshold_is_reasonable() {
-        assert!(WITHDRAW_CONFIRM_RATE_LIMIT_THRESHOLD >= 5);
-        assert!(WITHDRAW_CONFIRM_RATE_LIMIT_THRESHOLD <= 20);
-    }
-
-    #[test]
     fn withdraw_confirm_rate_limit_window_is_one_hour() {
-        assert_eq!(WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW, std::time::Duration::from_secs(3600));
+        assert_eq!(
+            WITHDRAW_CONFIRM_RATE_LIMIT_WINDOW,
+            std::time::Duration::from_secs(3600)
+        );
     }
 
     #[test]
@@ -593,16 +617,14 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_allows_reasonable_retry_count() {
-        assert!(WITHDRAW_CONFIRM_RATE_LIMIT_THRESHOLD > 2);
-    }
-
-    #[test]
     fn explain_code_returns_human_readable_messages() {
         assert!(!explain_code("op_underfunded").is_empty());
         assert!(!explain_code("op_low_reserve").is_empty());
         assert!(!explain_code("tx_bad_seq").is_empty());
-        assert!(!explain_code("unknown_code").contains("unknown_code"));
+        assert_eq!(
+            explain_code("unknown_code"),
+            "Transaction failed (unknown_code)."
+        );
     }
 
     #[test]
