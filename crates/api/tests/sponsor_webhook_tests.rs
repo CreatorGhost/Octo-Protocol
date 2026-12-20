@@ -1,22 +1,22 @@
 //! Tests for the `transaction.sponsored` webhook (issue: emit a webhook after every fee-bump
 //! sponsorship attempt).
 //!
-//! These exercise the full `/v1/wallets/:id/sponsor` route against fresh, **unfunded** testnet
-//! wallets, so the fee-bump always fails on submission (no friendbot funding required) — the
-//! webhook must still fire with `status: "failed"`. The deliberately-confirmed counterpart,
+//! These exercise the full `/v1/wallets/:id/sponsor` route against a Horizon stand-in that
+//! always rejects the submission, so the fee-bump fails — the webhook must still fire with
+//! `status: "failed"`. The deliberately-confirmed counterpart,
 //! `sponsored_webhook_fires_on_confirmation`, lives in `horizon_live_tests.rs` (gated behind
 //! `OCTO_LIVE_TESTS=1`) because it needs two friendbot-funded accounts and a real on-chain
 //! confirmation, matching this crate's existing convention for live-network tests.
 //!
 //! Require Postgres via `DATABASE_URL` (skipped with a message otherwise, like `api_tests.rs`).
-//! The Horizon submission itself still reaches the real testnet network (there is no mock), but
-//! only to observe a fast rejection — no funding or confirmation polling is involved.
+//! No network is involved: see `start_mock_horizon` for why the real testnet no longer works
+//! for this case.
 
 mod common;
 
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use octo_api::{build_router, AppState};
 use octo_store::Store;
@@ -40,6 +40,43 @@ fn database_url() -> Option<String> {
     std::env::var("DATABASE_URL").ok()
 }
 
+/// A Horizon stand-in that answers the account lookup but always rejects the submission.
+///
+/// These tests originally pointed at the real testnet and relied on the wallet being unfunded to
+/// make the fee-bump fail. The sponsor route later gained a pre-flight sequence check, which
+/// rejects an unfunded account with 400 *before* submitting — so the submission under test never
+/// happened and the webhook never fired. Serving a plausible account here restores the original
+/// intent: get past pre-flight, then fail at submission and assert the webhook still fires.
+async fn start_mock_horizon() -> String {
+    async fn account() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "sequence": "0",
+            "balances": [{ "balance": "10000.0000000", "asset_type": "native" }],
+            "subentry_count": 0,
+            "num_sponsoring": 0,
+            "num_sponsored": 0
+        }))
+    }
+
+    async fn submit() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "hash": format!("mock-{}", uuid::Uuid::new_v4().simple()),
+            "successful": false,
+            "extras": { "result_codes": { "transaction": "tx_failed", "operations": ["op_underfunded"] } }
+        }))
+    }
+
+    let app = Router::new()
+        .route("/transactions", post(submit))
+        .route("/accounts/:account_id", get(account));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
 async fn test_state() -> Option<AppState> {
     let url = database_url()?;
     let store = Store::connect(&url).await.expect("connect");
@@ -49,7 +86,7 @@ async fn test_state() -> Option<AppState> {
         store,
         master_key,
         StellarNetwork::Testnet,
-        "https://horizon-testnet.stellar.org".into(),
+        start_mock_horizon().await,
         None,
         octo_email::EmailSender::new_captured(),
     ))

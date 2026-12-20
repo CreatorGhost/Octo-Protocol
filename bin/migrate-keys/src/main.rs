@@ -169,7 +169,7 @@ async fn main() -> Result<()> {
                 context.as_bytes(),
                 account_id,
             )
-                .with_context(|| format!("reseal wallet {}", wallet.id))?;
+            .with_context(|| format!("reseal wallet {}", wallet.id))?;
 
             if cfg.dry_run {
                 total_skipped += 1;
@@ -282,8 +282,11 @@ fn read_checkpoint(path: &Path, fingerprint: &str) -> Result<Option<Uuid>> {
 /// Persist the cursor via write-then-rename so a crash mid-write never leaves a torn file.
 fn write_checkpoint(path: &Path, fingerprint: &str, after_id: Uuid) -> Result<()> {
     let tmp = path.with_extension("checkpoint.tmp");
-    std::fs::write(&tmp, format!("fingerprint={fingerprint}\nafter_id={after_id}\n"))
-        .with_context(|| format!("write checkpoint {}", tmp.display()))?;
+    std::fs::write(
+        &tmp,
+        format!("fingerprint={fingerprint}\nafter_id={after_id}\n"),
+    )
+    .with_context(|| format!("write checkpoint {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replace checkpoint {}", path.display()))
 }
 

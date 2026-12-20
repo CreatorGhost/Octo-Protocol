@@ -347,10 +347,12 @@ pub fn self_test(master_key: &[u8; MASTER_KEY_LEN]) -> Result<(), CryptoError> {
 
 /// Convenience: parse a 32-byte master key from a byte slice (e.g. decoded from a KMS/env value).
 pub fn master_key_from_slice(bytes: &[u8]) -> Result<[u8; MASTER_KEY_LEN], CryptoError> {
-    bytes.try_into().map_err(|_| CryptoError::InvalidMasterKeyLength {
-        expected: MASTER_KEY_LEN,
-        actual: bytes.len(),
-    })
+    bytes
+        .try_into()
+        .map_err(|_| CryptoError::InvalidMasterKeyLength {
+            expected: MASTER_KEY_LEN,
+            actual: bytes.len(),
+        })
 }
 
 #[cfg(test)]
@@ -406,14 +408,7 @@ mod tests {
         let old_mk = key();
         let new_mk = key();
         let sealed = seal(&old_mk, b"seed", CTX).unwrap();
-        let migrated = reseal_with_account_id(
-            &old_mk,
-            &new_mk,
-            &sealed,
-            CTX,
-            "GACCOUNT",
-        )
-        .unwrap();
+        let migrated = reseal_with_account_id(&old_mk, &new_mk, &sealed, CTX, "GACCOUNT").unwrap();
         assert_eq!(migrated.scheme, SCHEME_V2);
         assert_eq!(
             open_with_account_id(&new_mk, &migrated, CTX, "GACCOUNT")
@@ -456,9 +451,13 @@ mod tests {
 
         for _ in 0..10_000 {
             let sealed = seal(&mk, secret, CTX).unwrap();
-            assert!(nonces.insert(sealed.nonce), "nonce reused across seal calls");
+            assert!(
+                nonces.insert(sealed.nonce),
+                "nonce reused across seal calls"
+            );
         }
     }
+
     #[test]
     fn nonces_show_no_correlation_with_varying_plaintext_and_key_across_a_large_sample() {
         const SAMPLE_SIZE: usize = 10_000;
@@ -479,7 +478,10 @@ mod tests {
             OsRng.fill_bytes(&mut pt);
 
             let sealed = seal(&mk, &pt, CTX).unwrap();
-            assert!(nonces.insert(sealed.nonce), "nonce collision detected in varied sample");
+            assert!(
+                nonces.insert(sealed.nonce),
+                "nonce collision detected in varied sample"
+            );
 
             let n_val = sealed.nonce[0] as f64;
             let k_val = mk[0] as f64;
@@ -502,8 +504,14 @@ mod tests {
             / (((n * sum_n_sq - sum_n * sum_n) * (n * sum_p_sq - sum_p * sum_p)).sqrt());
 
         // Pearson correlation between nonce and input bytes must be negligible (< 0.05).
-        assert!(r_key.abs() < 0.05, "correlation detected between nonce and key: {r_key}");
-        assert!(r_pt.abs() < 0.05, "correlation detected between nonce and plaintext: {r_pt}");
+        assert!(
+            r_key.abs() < 0.05,
+            "correlation detected between nonce and key: {r_key}"
+        );
+        assert!(
+            r_pt.abs() < 0.05,
+            "correlation detected between nonce and plaintext: {r_pt}"
+        );
     }
 
     #[test]

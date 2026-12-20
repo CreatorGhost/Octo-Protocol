@@ -282,8 +282,12 @@ async fn log_output_for_a_request_consistently_carries_the_same_request_id_acros
         .with_ansi(false)
         .finish();
 
-    // Register test subscriber for the current thread during test execution.
-    let _guard = tracing::subscriber::set_default(subscriber);
+    // Installed globally rather than per-thread: tracing caches each callsite's `Interest` the
+    // first time it is reached, and the other tests in this binary drive the same middleware
+    // with no subscriber set, which caches those spans as disabled for the whole process. Only
+    // setting the global default rebuilds that cache, so this test is order-independent.
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("only this test installs a global subscriber");
 
     // Handler with a nested child span to test span inheritance.
     async fn nested_handler() -> &'static str {

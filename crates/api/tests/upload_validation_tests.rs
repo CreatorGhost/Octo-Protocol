@@ -20,6 +20,12 @@ fn database_url() -> Option<String> {
 }
 
 async fn test_state() -> Option<octo_api::AppState> {
+    // `GET /v1/uploads/signature` answers 400 unless Cloudinary is configured. The handler only
+    // HMACs the params locally (no network), so dummy credentials are enough to exercise it.
+    std::env::set_var("CLOUDINARY_CLOUD_NAME", "test-cloud");
+    std::env::set_var("CLOUDINARY_API_KEY", "test-key");
+    std::env::set_var("CLOUDINARY_API_SECRET", "test-secret");
+
     let url = database_url()?;
     let store = Store::connect(&url).await.expect("connect");
     store.migrate().await.expect("migrate");

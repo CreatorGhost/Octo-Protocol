@@ -15,3 +15,16 @@ fa0d1f5f110b03c32ba1588a3bab0bc562aac949:crates/ingest/tests/evm_ingest_tests.rs
 
 # Documentation: the sample curl request shown on the landing page, with a placeholder token.
 002e34fa51ce22294466d4f58e118457cd0011db:frontend/src/components/landing/Developers.tsx:curl-auth-header:3
+
+# Test fixture: the `resend_api_key` field of the `safe()` MainnetCheck builder, used by
+# mainnet_guard's unit tests to assert a well-formed config passes. Not present at HEAD — the
+# current mainnet_guard.rs has no such field — but reachable in history.
+# NOTE: this value is shaped like a real Resend key (`re_` + 24 chars). It is a test fixture, but
+# if it was ever copied from a live key that key should be rotated.
+fff1d6ec595581ce9c97559c95a347169e3e206b:bin/server/src/mainnet_guard.rs:generic-api-key:175
+
+# Documentation: two sample log lines inside a fenced ```text block in the key-rotation runbook
+# ("wallet_id=9d14... migrated" and "total_migrated=142 total_skipped=0 ..."). Illustrative
+# output, not credentials.
+50d0ee3c2d4cf270c08adeb402f48204a220f100:docs/runbook-migrate-keys.md:generic-api-key:67
+50d0ee3c2d4cf270c08adeb402f48204a220f100:docs/runbook-migrate-keys.md:generic-api-key:70
