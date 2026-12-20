@@ -4,6 +4,16 @@
 //! is best-effort ([`record`]) except for secret-adjacent reads, which use [`record_strict`] and
 //! refuse to proceed without an audit row. Rows are hash-chained per user for tamper evidence
 //! (see `octo_store::AuditChainKey`).
+//!
+//! # Public field limits
+//!
+//! Audit `action` and `target` values are validated before persistence:
+//!
+//! - `action`: 1..=[`MAX_ACTION_LEN`] bytes, no newlines or unsupported control characters.
+//! - `target`: 0..=[`MAX_TARGET_LEN`] bytes, no newlines or unsupported control characters.
+//!
+//! Newlines (`\n`, `\r`) and control characters other than tab (`\t`) are rejected to prevent
+//! log injection and oversized audit entries.
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -97,7 +107,67 @@ mod tests {
         let h = HeaderMap::new();
         assert_eq!(client_ip(&h), None);
     }
+
+    // -------------------------------------------------------------------------
+    // #773 – table-driven coverage for audit field validation
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn validate_action_accepts_valid_values() {
+        let cases = [
+            "sign in",
+            "created wallet",
+            "retrieved encrypted seed backup",
+            "withdrawal\trequested",
+        ];
+        for action in cases {
+            assert!(validate_action(action).is_ok(), "expected valid: {action:?}");
+        }
+    }
+
+    #[test]
+    fn validate_action_rejects_invalid_values() {
+        let too_long = "a".repeat(MAX_ACTION_LEN + 1);
+        let cases: [&str; 5] = [
+            "",
+            "sign in\nforged",
+            "sign in\rforged",
+            "sign in\u{0000}",
+            too_long.as_str(),
+        ];
+        for action in cases {
+            assert!(validate_action(action).is_err(), "expected invalid: {action:?}");
+        }
+    }
+
+    #[test]
+    fn validate_target_accepts_valid_values() {
+        let cases = [None, Some("wallet:123"), Some("address:abc"), Some("id\t1")];
+        for target in cases {
+            assert!(validate_target(target).is_ok(), "expected valid: {target:?}");
+        }
+    }
+
+    #[test]
+    fn validate_target_rejects_invalid_values() {
+        let too_long = "t".repeat(MAX_TARGET_LEN + 1);
+        let cases: [Option<&str>; 4] = [
+            Some("wallet:1\nforged"),
+            Some("wallet:1\rforged"),
+            Some("wallet:1\u{0007}"),
+            Some(too_long.as_str()),
+        ];
+        for target in cases {
+            assert!(validate_target(target).is_err(), "expected invalid: {target:?}");
+        }
+    }
 }
+
+/// Maximum length (in bytes) of an audit `action` value.
+pub const MAX_ACTION_LEN: usize = 128;
+
+/// Maximum length (in bytes) of an audit `target` value.
+pub const MAX_TARGET_LEN: usize = 256;
 
 /// Audit categories (shown as colored chips in the dashboard).
 pub mod category {
@@ -133,6 +203,37 @@ pub fn client_ip(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+/// Returns `true` if `value` contains a newline or an unsupported control character.
+fn has_disallowed_control_chars(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_control() && c != '\t')
+}
+
+/// Validate an audit `action` value against public limits.
+pub fn validate_action(action: &str) -> Result<(), ApiError> {
+    if action.is_empty() || action.len() > MAX_ACTION_LEN {
+        return Err(ApiError::BadRequest);
+    }
+    if has_disallowed_control_chars(action) {
+        return Err(ApiError::BadRequest);
+    }
+    Ok(())
+}
+
+/// Validate an optional audit `target` value against public limits.
+pub fn validate_target(target: Option<&str>) -> Result<(), ApiError> {
+    if let Some(target) = target {
+        if target.len() > MAX_TARGET_LEN {
+            return Err(ApiError::BadRequest);
+        }
+        if has_disallowed_control_chars(target) {
+            return Err(ApiError::BadRequest);
+        }
+    }
+    Ok(())
+}
+
 /// Record an audit event. Never fails the caller — logs and moves on.
 pub async fn record(
     state: &AppState,
@@ -142,6 +243,10 @@ pub async fn record(
     target: Option<&str>,
     headers: &HeaderMap,
 ) {
+    if let Err(e) = validate_action(action).and_then(|()| validate_target(target)) {
+        tracing::warn!(error = ?e, "rejected invalid audit field");
+        return;
+    }
     let ip = client_ip(headers);
     if let Err(e) = state
         .store()
@@ -171,6 +276,8 @@ pub async fn record_strict(
     target: Option<&str>,
     headers: &HeaderMap,
 ) -> Result<(), ApiError> {
+    validate_action(action)?;
+    validate_target(target)?;
     let ip = client_ip(headers);
     state
         .store()
