@@ -322,7 +322,9 @@ so it cannot escalate or revoke itself.
 ## Uploads
 
 - `GET /v1/uploads/signature` — a short-lived signed upload signature for the configured
-  Cloudinary account. When the server has no Cloudinary settings the endpoint answers `503`
+  Cloudinary account. The signed params are exactly `folder` (server-pinned to `octo/payment-links`)
+  and `timestamp`; the server takes no caller-supplied params, and the client must send no others.
+  When the server has no Cloudinary settings the endpoint answers `503`
   (`service_unavailable`); the client did nothing wrong.
 
 ## Conventions

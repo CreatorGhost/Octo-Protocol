@@ -38,4 +38,9 @@ docs {
   attribution and key derivation never change. A different customer_ref for the same
   wallet allocates a distinct address; reusing a customer_ref with a different wallet
   is a separate allocation.
+
+  Customer references are unique per wallet: the database enforces the constraint, so
+  concurrent allocations of the same customer_ref yield exactly one winner. A duplicate
+  reference returns the established conflict error (HTTP 409) rather than leaking or
+  reassigning another customer's reference data.
 }

@@ -371,5 +371,11 @@ MIT — see [LICENSE](LICENSE).
 
 <!-- handsoff-issue-776 -->
 - #776: fix(audit): Prevent audit-chain key rotation from accepting mixed-key links
+
+<!-- handsoff-issue-770 -->
+- #770: fix(wallets): Make wallet ownership checks consistent across nested routes
+
+<!-- handsoff-issue-771 -->
+- #771: fix(wallets): Reject archive transitions for wallets with active financial activity
 <!-- handsoff-issue-756 -->
 - #756: fix(api): Preserve deterministic keyset pagination for timestamp collisions

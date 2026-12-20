@@ -18,6 +18,10 @@ impl Store {
     /// derived id, so lost-response retries are safe. Concurrent retries race on the unique
     /// `(wallet_id, customer_ref)` constraint; the loser rolls back its counter bump and maps
     /// to the winner's allocation. Requests without a `customer_ref` are not deduplicated.
+    ///
+    /// `customer_ref` is unique per wallet (enforced by the database unique constraint).
+    /// Concurrent allocations of the same reference race on that constraint: exactly one
+    /// caller wins and the others receive [`StoreError::Conflict`].
     pub async fn allocate_address(
         &self,
         wallet_id: Uuid,
@@ -52,6 +56,10 @@ impl Store {
     /// the pair already exists, the existing address is returned as-is (no new id is consumed
     /// and the stored derivation/ownership is preserved). If a concurrent request wins the
     /// race, the unique-constraint conflict is mapped to the existing allocation.
+    ///
+    /// `customer_ref` uniqueness is scoped per wallet and enforced by the database unique
+    /// constraint rather than a pre-check, so concurrent allocations of the same reference are
+    /// race-safe: exactly one caller wins and the rest receive [`StoreError::Conflict`].
     pub async fn allocate_addresses(
         &self,
         wallet_id: Uuid,
@@ -133,6 +141,24 @@ impl Store {
         }
 
         tx.commit().await?;
+
+        // Recheck ownership and canonical reference after allocation so a concurrent winner's
+        // reference data is never assigned to or leaked to this caller.
+        for address in &addresses {
+            if address.wallet_id != wallet_id {
+                return Err(StoreError::Conflict);
+            }
+            if let Some(expected_ref) = address.customer_ref.as_deref() {
+                let canonical = self
+                    .address_by_customer_ref(wallet_id, expected_ref)
+                    .await?;
+                match canonical {
+                    Some(row) if row.id == address.id => {}
+                    _ => return Err(StoreError::Conflict),
+                }
+            }
+        }
+
         Ok(addresses)
     }
 
@@ -212,6 +238,28 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    /// Bulk form of [`Store::address_by_customer_ref`]: the addresses in `wallet_id` whose
+    /// `customer_ref` is one of `customer_refs`, in no particular order.
+    ///
+    /// Scoped to the wallet exactly like the single lookup, so a reference that exists only on
+    /// another wallet is simply absent from the result. References with no address are omitted;
+    /// callers match results back to their inputs by `customer_ref`. `customer_ref` is unique per
+    /// wallet, so there is at most one row per input. Callers must bound `customer_refs`.
+    pub async fn addresses_by_customer_refs(
+        &self,
+        wallet_id: Uuid,
+        customer_refs: &[String],
+    ) -> Result<Vec<Address>, StoreError> {
+        let rows = sqlx::query_as::<_, Address>(
+            "SELECT * FROM addresses WHERE wallet_id = $1 AND customer_ref = ANY($2)",
+        )
+        .bind(wallet_id)
+        .bind(customer_refs)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     /// Find the address for a given `(wallet_id, muxed_id)`, if any.
