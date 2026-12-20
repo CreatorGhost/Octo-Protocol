@@ -35,6 +35,9 @@ pub const RESPONSE_SNIPPET_MAX_BYTES: usize = 1024;
 /// Extra bytes read past the snippet cap so a secret straddling the cut is still redacted.
 const REDACTION_SLACK_BYTES: usize = 1024;
 
+/// Upper bound on a `Retry-After` hint we will wait for, so a hostile endpoint cannot stall us.
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
+
 /// Default retry policy: 3 attempts, ~1s then ~2s backoff, bounded by the delivery timeout.
 fn default_retry_policy() -> RetryPolicy {
     RetryPolicy {
@@ -52,6 +55,10 @@ struct AttemptOutcome {
     status: Option<u16>,
     /// Redacted, truncated response body.
     body_snippet: Option<String>,
+    /// Bounded `Retry-After` hint from the endpoint, if it sent a usable one.
+    retry_after: Option<Duration>,
+    /// Endpoint was deleted or deactivated mid-delivery, so no request was sent.
+    withdrawn: bool,
 }
 
 impl AttemptOutcome {
@@ -63,8 +70,20 @@ impl AttemptOutcome {
 // Transport errors and 5xx are transient; any other non-2xx is the endpoint's final answer.
 impl Retriable for AttemptOutcome {
     fn is_retriable(&self) -> bool {
-        self.status.is_none_or(|s| s >= 500)
+        !self.withdrawn && self.status.is_none_or(|s| s >= 500)
     }
+}
+
+/// Parse a `Retry-After` header given in delta-seconds, clamped to [`RETRY_AFTER_MAX`].
+///
+/// HTTP-date values and anything malformed return `None`, so the caller falls back to backoff.
+pub fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs).min(RETRY_AFTER_MAX))
 }
 
 /// Sends signed webhooks for a wallet's active endpoints, with retry + delivery logging.
@@ -172,13 +191,28 @@ impl WebhookSender {
                 move || {
                     attempts_ref.fetch_add(1, Ordering::Relaxed);
                     async move {
-                        let outcome = self.attempt_once(ep, signature_ref, body_bytes).await;
+                        // Re-checked before every attempt, so queued retries never reach a deleted endpoint.
+                        let outcome = if self.endpoint_withdrawn(ep.id).await {
+                            AttemptOutcome {
+                                withdrawn: true,
+                                ..AttemptOutcome::default()
+                            }
+                        } else {
+                            self.attempt_once(ep, signature_ref, body_bytes).await
+                        };
                         *last_ref.lock().unwrap() = outcome.clone();
                         if outcome.is_success() {
-                            Ok(outcome)
-                        } else {
-                            Err(outcome)
+                            return Ok(outcome);
                         }
+                        // Honor the endpoint's hint before the next attempt; the outer deadline still bounds it.
+                        let more =
+                            attempts_ref.load(Ordering::Relaxed) < self.retry_policy.max_attempts;
+                        if let (true, true, Some(hint)) =
+                            (more, outcome.is_retriable(), outcome.retry_after)
+                        {
+                            tokio::time::sleep(hint).await;
+                        }
+                        Err(outcome)
                     }
                 },
             ),
@@ -223,6 +257,14 @@ impl WebhookSender {
         status == "delivered"
     }
 
+    /// True unless the endpoint is still active; a lookup error fails closed.
+    async fn endpoint_withdrawn(&self, id: Uuid) -> bool {
+        !matches!(
+            self.store.webhook_endpoint_is_dispatchable(id).await,
+            Ok(true)
+        )
+    }
+
     /// One signed POST. Reads at most a bounded prefix of the response body.
     async fn attempt_once(
         &self,
@@ -256,9 +298,16 @@ impl WebhookSender {
             }
         }
 
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after);
         AttemptOutcome {
             status: Some(status),
             body_snippet: response_snippet(&raw, &[signature, ep.secret.as_str()]),
+            retry_after,
+            withdrawn: false,
         }
     }
 }
@@ -401,7 +450,32 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_safe_url, redact_url, response_snippet, RESPONSE_SNIPPET_MAX_BYTES};
+    use super::{
+        is_safe_url, parse_retry_after, redact_url, response_snippet, RESPONSE_SNIPPET_MAX_BYTES,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn retry_after_accepts_delta_seconds_and_clamps_to_the_ceiling() {
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after("3600"), Some(super::RETRY_AFTER_MAX));
+        assert_eq!(parse_retry_after("99999999999999999999999"), None);
+    }
+
+    #[test]
+    fn retry_after_falls_back_on_malformed_or_date_values() {
+        for raw in [
+            "",
+            "-1",
+            "+5",
+            "1.5",
+            "soon",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after(raw), None, "{raw:?}");
+        }
+    }
 
     #[test]
     fn redact_url_logs_only_scheme_host_and_port() {
@@ -603,5 +677,42 @@ mod tests {
         let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
         assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
         assert!(snippet.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_two_byte_char() {
+        // "a" + 1000×"é" is 2001 bytes; the byte-1024 cut falls inside an "é", so it backs off to 1023.
+        let body = format!("a{}", "é".repeat(1000));
+        let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
+        assert_eq!(snippet.len(), 1023);
+        assert!(snippet.starts_with('a') && snippet[1..].chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_three_byte_char() {
+        // 1024 % 3 == 1, so the cut lands one byte into a "€" and must back off to 1023.
+        let snippet = response_snippet("€".repeat(500).as_bytes(), &[]).unwrap();
+        assert_eq!(snippet.len(), 1023);
+        assert!(snippet.chars().all(|c| c == '€'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_four_byte_char() {
+        // Prefix of 2 bytes shifts the cut to 1024 - 2 = 1022 within the 4-byte emoji run.
+        let body = format!("ab{}", "😀".repeat(400));
+        let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
+        assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
+        assert_eq!(snippet.len(), 1022);
+        assert!(snippet.starts_with("ab") && snippet[2..].chars().all(|c| c == '😀'));
+    }
+
+    #[test]
+    fn response_snippet_handles_a_raw_prefix_cut_mid_character() {
+        // The network reader can stop mid-char; the lossy decode must still yield valid UTF-8 within the cap.
+        let raw = "€".repeat(1000);
+        let cut = &raw.as_bytes()[..2048];
+        let snippet = response_snippet(cut, &[]).unwrap();
+        assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
+        assert!(snippet.chars().all(|c| c == '€'));
     }
 }
