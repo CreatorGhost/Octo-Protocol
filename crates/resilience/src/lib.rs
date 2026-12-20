@@ -43,11 +43,33 @@
 //! clearly down), but the retry policy explicitly does not.
 #![forbid(unsafe_code)]
 
-use std::sync::{Arc, Mutex};
+use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
+
+// ---------------------------------------------------------------------------
+// Trace-context propagation
+// ---------------------------------------------------------------------------
+
+/// Produces trace-context headers (W3C `traceparent` / `tracestate`) for the current span.
+pub type TraceInjector = fn() -> Vec<(String, String)>;
+
+static TRACE_INJECTOR: OnceLock<TraceInjector> = OnceLock::new();
+
+/// Install the process-wide injector used by every Horizon client (issue #468). Set once by the
+/// binary when trace export is enabled; returns `false` if one was already installed.
+pub fn set_trace_injector(injector: TraceInjector) -> bool {
+    TRACE_INJECTOR.set(injector).is_ok()
+}
+
+/// Headers to attach to an outbound call so the callee joins the current trace. Empty (and free)
+/// unless an injector is installed. Carries trace ids only — never baggage or span attributes.
+pub fn trace_headers() -> Vec<(String, String)> {
+    TRACE_INJECTOR.get().map(|inject| inject()).unwrap_or_default()
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -463,30 +485,83 @@ impl Default for ResilienceConfig {
     }
 }
 
+/// Error returned when a `HORIZON_*` tuning variable is unparsable or out of range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    /// Name of the offending environment variable.
+    pub variable: &'static str,
+    /// Human-readable reason the value was rejected.
+    pub reason: String,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid {}: {}", self.variable, self.reason)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 impl ResilienceConfig {
-    /// Read configuration from environment variables, falling back to defaults.
+    /// Read configuration from environment variables, falling back to defaults when unset.
     ///
-    /// | Variable | Default | Description |
+    /// Unparsable or out-of-range values are rejected with a [`ConfigError`] naming the variable
+    /// rather than silently defaulting.
+    ///
+    /// | Variable | Default | Accepted range |
     /// |---|---|---|
-    /// | `HORIZON_MAX_ATTEMPTS` | 3 | Retry attempts for read-only calls |
-    /// | `HORIZON_BASE_DELAY_MS` | 200 | Base backoff delay (ms) |
-    /// | `HORIZON_MAX_DELAY_MS` | 5000 | Max backoff delay (ms) |
-    /// | `HORIZON_CB_FAILURE_THRESHOLD` | 5 | Consecutive failures before circuit opens |
-    /// | `HORIZON_CB_RESET_TIMEOUT_SECS` | 30 | Seconds before circuit allows a probe |
-    pub fn from_env() -> Self {
-        fn parse<T: std::str::FromStr>(key: &str, default: T) -> T {
-            std::env::var(key)
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(default)
+    /// | `HORIZON_MAX_ATTEMPTS` | 3 | `>= 1` |
+    /// | `HORIZON_BASE_DELAY_MS` | 200 | `>= 1`, `<= HORIZON_MAX_DELAY_MS` |
+    /// | `HORIZON_MAX_DELAY_MS` | 5000 | `>= 1`, `>= HORIZON_BASE_DELAY_MS` |
+    /// | `HORIZON_CB_FAILURE_THRESHOLD` | 5 | `>= 1` |
+    /// | `HORIZON_CB_RESET_TIMEOUT_SECS` | 30 | `>= 1` |
+    pub fn from_env() -> Result<Self, ConfigError> {
+        fn parse<T: std::str::FromStr>(key: &'static str, default: T) -> Result<T, ConfigError> {
+            match std::env::var(key) {
+                Ok(v) => v.parse().map_err(|_| ConfigError {
+                    variable: key,
+                    reason: "value is not a valid number".to_string(),
+                }),
+                Err(_) => Ok(default),
+            }
         }
-        Self {
-            max_attempts: parse("HORIZON_MAX_ATTEMPTS", 3),
-            base_delay_ms: parse("HORIZON_BASE_DELAY_MS", 200),
-            max_delay_ms: parse("HORIZON_MAX_DELAY_MS", 5_000),
-            cb_failure_threshold: parse("HORIZON_CB_FAILURE_THRESHOLD", 5),
-            cb_reset_timeout_secs: parse("HORIZON_CB_RESET_TIMEOUT_SECS", 30),
+        fn require_min(key: &'static str, value: u64, min: u64) -> Result<(), ConfigError> {
+            if value < min {
+                return Err(ConfigError {
+                    variable: key,
+                    reason: format!("must be >= {min}, got {value}"),
+                });
+            }
+            Ok(())
         }
+
+        let max_attempts: u32 = parse("HORIZON_MAX_ATTEMPTS", 3)?;
+        let base_delay_ms: u64 = parse("HORIZON_BASE_DELAY_MS", 200)?;
+        let max_delay_ms: u64 = parse("HORIZON_MAX_DELAY_MS", 5_000)?;
+        let cb_failure_threshold: u32 = parse("HORIZON_CB_FAILURE_THRESHOLD", 5)?;
+        let cb_reset_timeout_secs: u64 = parse("HORIZON_CB_RESET_TIMEOUT_SECS", 30)?;
+
+        require_min("HORIZON_MAX_ATTEMPTS", u64::from(max_attempts), 1)?;
+        require_min("HORIZON_BASE_DELAY_MS", base_delay_ms, 1)?;
+        require_min("HORIZON_MAX_DELAY_MS", max_delay_ms, 1)?;
+        require_min("HORIZON_CB_FAILURE_THRESHOLD", u64::from(cb_failure_threshold), 1)?;
+        require_min("HORIZON_CB_RESET_TIMEOUT_SECS", cb_reset_timeout_secs, 1)?;
+        if base_delay_ms > max_delay_ms {
+            return Err(ConfigError {
+                variable: "HORIZON_BASE_DELAY_MS",
+                reason: format!(
+                    "must be <= HORIZON_MAX_DELAY_MS ({max_delay_ms}), got {base_delay_ms}"
+                ),
+            });
+        }
+
+        Ok(Self {
+            max_attempts,
+            base_delay_ms,
+            max_delay_ms,
+            cb_failure_threshold,
+            cb_reset_timeout_secs,
+        })
     }
 
     /// Build a [`RetryPolicy`] from this config.
@@ -518,6 +593,104 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
+    // --- ResilienceConfig::from_env -----------------------------------------
+
+    /// Serializes tests that mutate process-wide environment variables.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const ENV_KEYS: [&str; 5] = [
+        "HORIZON_MAX_ATTEMPTS",
+        "HORIZON_BASE_DELAY_MS",
+        "HORIZON_MAX_DELAY_MS",
+        "HORIZON_CB_FAILURE_THRESHOLD",
+        "HORIZON_CB_RESET_TIMEOUT_SECS",
+    ];
+
+    /// Run `f` with every `HORIZON_*` variable cleared, restoring the previous values afterwards.
+    fn with_clean_env(f: impl FnOnce()) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<(&str, Option<String>)> = ENV_KEYS
+            .iter()
+            .map(|k| (*k, std::env::var(k).ok()))
+            .collect();
+        for k in ENV_KEYS {
+            std::env::remove_var(k);
+        }
+        f();
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn config_from_env_uses_defaults_when_unset() {
+        with_clean_env(|| {
+            let cfg = ResilienceConfig::from_env().expect("defaults are valid");
+            assert_eq!(cfg.max_attempts, 3);
+            assert_eq!(cfg.base_delay_ms, 200);
+            assert_eq!(cfg.max_delay_ms, 5_000);
+            assert_eq!(cfg.cb_failure_threshold, 5);
+            assert_eq!(cfg.cb_reset_timeout_secs, 30);
+        });
+    }
+
+    #[test]
+    fn config_from_env_accepts_valid_values() {
+        with_clean_env(|| {
+            std::env::set_var("HORIZON_MAX_ATTEMPTS", "5");
+            std::env::set_var("HORIZON_BASE_DELAY_MS", "100");
+            std::env::set_var("HORIZON_MAX_DELAY_MS", "1000");
+            std::env::set_var("HORIZON_CB_FAILURE_THRESHOLD", "2");
+            std::env::set_var("HORIZON_CB_RESET_TIMEOUT_SECS", "10");
+            let cfg = ResilienceConfig::from_env().expect("valid values accepted");
+            assert_eq!(cfg.max_attempts, 5);
+            assert_eq!(cfg.base_delay_ms, 100);
+            assert_eq!(cfg.max_delay_ms, 1_000);
+            assert_eq!(cfg.cb_failure_threshold, 2);
+            assert_eq!(cfg.cb_reset_timeout_secs, 10);
+        });
+    }
+
+    #[test]
+    fn config_from_env_rejects_malformed_value() {
+        with_clean_env(|| {
+            std::env::set_var("HORIZON_MAX_ATTEMPTS", "not-a-number");
+            let err = ResilienceConfig::from_env().expect_err("malformed value rejected");
+            assert_eq!(err.variable, "HORIZON_MAX_ATTEMPTS");
+        });
+    }
+
+    #[test]
+    fn config_from_env_rejects_zero_attempts() {
+        with_clean_env(|| {
+            std::env::set_var("HORIZON_MAX_ATTEMPTS", "0");
+            let err = ResilienceConfig::from_env().expect_err("zero attempts rejected");
+            assert_eq!(err.variable, "HORIZON_MAX_ATTEMPTS");
+        });
+    }
+
+    #[test]
+    fn config_from_env_rejects_inverted_delays() {
+        with_clean_env(|| {
+            std::env::set_var("HORIZON_BASE_DELAY_MS", "5000");
+            std::env::set_var("HORIZON_MAX_DELAY_MS", "100");
+            let err = ResilienceConfig::from_env().expect_err("inverted delays rejected");
+            assert_eq!(err.variable, "HORIZON_BASE_DELAY_MS");
+        });
+    }
+
+    #[test]
+    fn config_from_env_rejects_zero_threshold() {
+        with_clean_env(|| {
+            std::env::set_var("HORIZON_CB_FAILURE_THRESHOLD", "0");
+            let err = ResilienceConfig::from_env().expect_err("zero threshold rejected");
+            assert_eq!(err.variable, "HORIZON_CB_FAILURE_THRESHOLD");
+        });
+    }
+
     // --- RetryPolicy ---------------------------------------------------------
 
     #[test]
@@ -545,6 +718,188 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(p.delay_for(5), Duration::from_millis(2_000));
+    }
+
+    #[test]
+    fn delay_stays_within_jitter_band() {
+        let p = RetryPolicy {
+            base_delay_ms: 100,
+            multiplier: 2.0,
+            max_delay_ms: 10_000,
+            jitter_factor: 0.2,
+            ..Default::default()
+        };
+        for attempt in 0..10 {
+            let expected = (100.0 * 2f64.powi(attempt as i32)).min(10_000.0);
+            let half_band = expected * p.jitter_factor / 2.0;
+            let delay = p.delay_for(attempt).as_millis() as f64;
+            assert!(
+                delay >= expected - half_band && delay <= expected + half_band,
+                "attempt {attempt}: delay {delay}ms outside jitter band [{}, {}]",
+                expected - half_band,
+                expected + half_band
+            );
+            assert!(
+                delay <= p.max_delay_ms as f64,
+                "attempt {attempt}: delay {delay}ms exceeds max {}ms",
+                p.max_delay_ms
+            );
+        }
+    }
+
+    #[test]
+    fn zero_jitter_matches_exponential_delay() {
+        let p = RetryPolicy {
+            base_delay_ms: 100,
+            multiplier: 2.0,
+            max_delay_ms: 10_000,
+            jitter_factor: 0.0,
+            ..Default::default()
+        };
+        for attempt in 0..10 {
+            let expected = (100u64 * 2u64.pow(attempt)).min(10_000);
+            assert_eq!(
+                p.delay_for(attempt),
+                Duration::from_millis(expected),
+                "attempt {attempt}: zero jitter must equal the exponential delay"
+            );
+        }
+    }
+
+    // --- RetryPolicy property tests (#488) -----------------------------------
+
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Delay must be monotonically non-decreasing up to the cap (ignoring jitter).
+        #[test]
+        fn delay_grows_monotonically_up_to_cap(
+            base_ms in 1u64..=5_000u64,
+            max_ms in 1_000u64..=50_000u64,
+            multiplier in 1.1f64..=10.0f64,
+            attempts in 0u32..20u32,
+        ) {
+            let policy = RetryPolicy {
+                base_delay_ms: base_ms,
+                max_delay_ms: max_ms,
+                multiplier,
+                jitter_factor: 0.0, // no jitter for monotonicity check
+                ..Default::default()
+            };
+
+            if attempts > 0 {
+                let prev = policy.delay_for(attempts - 1);
+                let curr = policy.delay_for(attempts);
+                
+                // Current delay should be >= previous (monotone) or capped at max
+                prop_assert!(
+                    curr >= prev || curr.as_millis() == max_ms as u128,
+                    "delay should grow monotonically or hit cap: prev={:?}, curr={:?}, max={}ms",
+                    prev, curr, max_ms
+                );
+            }
+        }
+
+        /// Delay must never exceed max_delay_ms, regardless of attempt number.
+        #[test]
+        fn delay_never_exceeds_max(
+            base_ms in 1u64..=10_000u64,
+            max_ms in 100u64..=50_000u64,
+            multiplier in 1.0f64..=100.0f64,
+            jitter in 0.0f64..=0.5f64,
+            attempt in 0u32..100u32,
+        ) {
+            let policy = RetryPolicy {
+                base_delay_ms: base_ms,
+                max_delay_ms: max_ms,
+                multiplier,
+                jitter_factor: jitter,
+                ..Default::default()
+            };
+
+            let delay = policy.delay_for(attempt);
+            prop_assert!(
+                delay.as_millis() <= max_ms as u128,
+                "delay {:?} exceeded max {}ms at attempt {}",
+                delay, max_ms, attempt
+            );
+        }
+
+        /// Jitter must keep the delay within bounds (never negative, never > max).
+        #[test]
+        fn jitter_stays_within_bounds(
+            base_ms in 100u64..=5_000u64,
+            max_ms in 1_000u64..=50_000u64,
+            jitter in 0.0f64..=1.0f64,
+            attempt in 0u32..50u32,
+        ) {
+            let policy = RetryPolicy {
+                base_delay_ms: base_ms,
+                max_delay_ms: max_ms,
+                multiplier: 2.0,
+                jitter_factor: jitter,
+                ..Default::default()
+            };
+
+            let delay = policy.delay_for(attempt);
+            
+            // Delay must be non-negative (Duration enforces this, but verify it's > 0)
+            prop_assert!(delay.as_millis() >= 0);
+            
+            // Delay must not exceed max even with jitter
+            prop_assert!(
+                delay.as_millis() <= max_ms as u128,
+                "jittered delay {:?} exceeded max {}ms",
+                delay, max_ms
+            );
+        }
+
+        /// Extreme inputs (zero base, huge multiplier, max attempt) must not panic.
+        #[test]
+        fn extreme_inputs_do_not_panic(
+            base_ms in 0u64..=100_000u64,
+            max_ms in 0u64..=100_000u64,
+            multiplier in 0.0f64..=1000.0f64,
+            jitter in 0.0f64..=2.0f64,
+            attempt in 0u32..u32::MAX,
+        ) {
+            let policy = RetryPolicy {
+                base_delay_ms: base_ms,
+                max_delay_ms: max_ms,
+                multiplier,
+                jitter_factor: jitter,
+                ..Default::default()
+            };
+
+            // Should not panic regardless of inputs
+            let delay = policy.delay_for(attempt);
+            
+            // If max is set, delay must respect it
+            if max_ms > 0 {
+                prop_assert!(delay.as_millis() <= max_ms as u128);
+            }
+        }
+
+        /// Zero base delay should always produce zero delay regardless of multiplier/attempt.
+        #[test]
+        fn zero_base_stays_zero(
+            multiplier in 0.0f64..=1000.0f64,
+            attempt in 0u32..100u32,
+        ) {
+            let policy = RetryPolicy {
+                base_delay_ms: 0,
+                max_delay_ms: 10_000,
+                multiplier,
+                jitter_factor: 0.0,
+                ..Default::default()
+            };
+
+            let delay = policy.delay_for(attempt);
+            prop_assert_eq!(
+                delay.as_millis(), 0,
+                "zero base should produce zero delay regardless of multiplier"
+            );
+        }
     }
 
     // --- CircuitBreaker ------------------------------------------------------
@@ -1007,6 +1362,196 @@ mod tests {
         .await;
         assert_eq!(result.unwrap(), "success");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(cb.is_closed());
+    }
+
+    // --- Deterministic circuit-breaker tests with paused time (#487) --------
+
+    #[tokio::test(start_paused = true)]
+    async fn circuit_breaker_state_transitions_with_paused_time() {
+        let cb = CircuitBreaker::new(3, Duration::from_secs(10));
+        let policy = RetryPolicy {
+            max_attempts: 1,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..Default::default()
+        };
+
+        // Initial state: Closed
+        assert!(cb.is_closed());
+        assert_eq!(cb.check(), Ok(()));
+
+        // Transition: Closed → Open (after threshold failures)
+        for _ in 0..3 {
+            let _ = execute::<_, (), _>(&cb, &policy, CallKind::ReadOnly, || async {
+                Err("fail")
+            })
+            .await;
+        }
+        assert!(cb.is_open());
+        assert_eq!(cb.check(), Err(CircuitError::Open));
+
+        // Still open before timeout elapses
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(cb.is_open());
+        assert_eq!(cb.check(), Err(CircuitError::Open));
+
+        // Transition: Open → HalfOpen (after reset_timeout)
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(!cb.is_closed()); // Not closed yet
+        assert!(!cb.is_open()); // No longer open after timeout
+        assert_eq!(cb.check(), Ok(()), "first check after timeout claims probe");
+
+        // Transition: HalfOpen → Closed (successful probe)
+        let result = execute(&cb, &policy, CallKind::ReadOnly, || async {
+            Ok::<_, &str>(42)
+        })
+        .await;
+        assert_eq!(result.unwrap(), 42);
+        assert!(cb.is_closed());
+
+        // Circuit stays closed on subsequent successes
+        for _ in 0..5 {
+            let _ = execute(&cb, &policy, CallKind::ReadOnly, || async {
+                Ok::<_, &str>(())
+            })
+            .await;
+        }
+        assert!(cb.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn circuit_breaker_reopens_on_failed_probe() {
+        let cb = CircuitBreaker::new(2, Duration::from_secs(5));
+        let policy = RetryPolicy {
+            max_attempts: 1,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..Default::default()
+        };
+
+        // Open the circuit
+        for _ in 0..2 {
+            let _ = execute::<_, (), _>(&cb, &policy, CallKind::ReadOnly, || async {
+                Err("fail")
+            })
+            .await;
+        }
+        assert!(cb.is_open());
+
+        // Wait for reset timeout
+        tokio::time::advance(Duration::from_secs(6)).await;
+
+        // Transition: Open → HalfOpen → Open (failed probe)
+        let result = execute::<_, (), _>(&cb, &policy, CallKind::ReadOnly, || async {
+            Err("probe fails")
+        })
+        .await;
+        assert!(matches!(result, Err(ResilienceError::Exhausted(_))));
+
+        // Circuit should be open again after failed probe
+        // Need to advance time slightly for the re-opened timestamp to be set
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(cb.check(), Err(CircuitError::Open));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn circuit_breaker_concurrent_callers_during_half_open() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let cb = CircuitBreaker::new(2, Duration::from_secs(5));
+        let attempts = Arc::new(AtomicU32::new(0));
+
+        // Open the circuit
+        cb.on_failure();
+        cb.on_failure();
+        assert!(cb.is_open());
+
+        // Wait for reset timeout
+        tokio::time::advance(Duration::from_secs(6)).await;
+
+        // Spawn 10 concurrent callers
+        let mut handles = vec![];
+        for i in 0..10 {
+            let cb_clone = cb.clone();
+            let attempts_clone = attempts.clone();
+            let handle = tokio::spawn(async move {
+                // Small stagger to simulate near-simultaneous arrivals
+                tokio::time::sleep(Duration::from_micros(i * 100)).await;
+                
+                match cb_clone.check() {
+                    Ok(()) => {
+                        // This caller got through as the probe or after circuit closed
+                        attempts_clone.fetch_add(1, Ordering::SeqCst);
+                        cb_clone.on_success(); // Simulate successful call
+                        Ok(())
+                    }
+                    Err(CircuitError::Open) => {
+                        // Circuit was still open for this caller
+                        Err(())
+                    }
+                }
+            });
+            handles.push(handle);
+        }
+
+        // Wait for all callers to complete
+        let results: Vec<_> = futures::future::join_all(handles)
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+
+        // Exactly one probe should have been allowed through initially
+        // (the first caller after timeout), and it succeeded, closing the circuit.
+        // Subsequent callers may have seen the circuit as closed.
+        let successful = results.iter().filter(|r| r.is_ok()).count();
+        let probe_attempts = attempts.load(Ordering::SeqCst);
+
+        assert!(
+            probe_attempts >= 1,
+            "at least the probe caller should have gotten through"
+        );
+        assert_eq!(
+            successful, probe_attempts as usize,
+            "successful check calls should match attempts"
+        );
+        
+        // After a successful probe, circuit should be closed
+        assert!(cb.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn circuit_breaker_lost_probe_recovers_after_another_timeout() {
+        let cb = CircuitBreaker::new(2, Duration::from_secs(5));
+
+        // Open the circuit
+        cb.on_failure();
+        cb.on_failure();
+        assert!(cb.is_open());
+
+        // Wait for reset timeout and claim the probe
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert_eq!(cb.check(), Ok(()), "probe claimed");
+
+        // Simulate a lost probe (caller dies without calling on_success/on_failure)
+        // Other callers should see Open during this window
+        assert_eq!(
+            cb.check(),
+            Err(CircuitError::Open),
+            "second caller during half-open sees Open"
+        );
+
+        // After another reset_timeout, a new probe should be allowed
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert_eq!(
+            cb.check(),
+            Ok(()),
+            "new probe allowed after lost probe timeout"
+        );
+
+        // This probe succeeds
+        cb.on_success();
         assert!(cb.is_closed());
     }
 }

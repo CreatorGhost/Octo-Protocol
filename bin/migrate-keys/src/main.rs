@@ -171,6 +171,11 @@ async fn main() -> Result<()> {
             )
             .with_context(|| format!("reseal wallet {}", wallet.id))?;
 
+            if cfg.dry_run {
+                total_skipped += 1;
+                tracing::info!(wallet_id = %wallet.id, "dry-run: would migrate wallet");
+                continue;
+            }
             // Atomically swap the DB record. The idempotency guard (expected_old_scheme)
             // means a concurrent run that already migrated this wallet is a safe no-op.
             let updated = store
@@ -197,8 +202,10 @@ async fn main() -> Result<()> {
         // Advance the cursor to the last wallet in this batch (ids are ordered ASC), and persist
         // it only now that every row in the batch is done, so a resume never skips a row.
         after_id = batch.last().map(|w| w.id);
-        if let Some(id) = after_id {
-            write_checkpoint(&cfg.checkpoint_path, &fingerprint, id)?;
+        if !cfg.dry_run {
+            if let Some(id) = after_id {
+                write_checkpoint(&cfg.checkpoint_path, &fingerprint, id)?;
+            }
         }
         batches_completed += 1;
         tracing::info!(
@@ -210,7 +217,9 @@ async fn main() -> Result<()> {
         );
     }
 
-    remove_checkpoint(&cfg.checkpoint_path)?;
+    if !cfg.dry_run {
+        remove_checkpoint(&cfg.checkpoint_path)?;
+    }
     tracing::info!(
         batches_completed,
         total_migrated,
@@ -297,6 +306,7 @@ struct Config {
     new_key: [u8; MASTER_KEY_LEN],
     batch_size: i64,
     checkpoint_path: PathBuf,
+    dry_run: bool,
 }
 
 impl Config {
@@ -315,20 +325,12 @@ impl Config {
             old_key
         };
 
-        // --batch-size N from argv, or DEFAULT_BATCH_SIZE.
-        let batch_size = std::env::args()
-            .skip_while(|a| a != "--batch-size")
-            .nth(1)
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(DEFAULT_BATCH_SIZE);
-        // LIMIT 0 returns an empty page, which the loop would misread as "migration complete".
-        if batch_size <= 0 {
-            anyhow::bail!("--batch-size must be a positive integer");
-        }
+        let batch_size = parse_batch_size(std::env::args())?;
 
         let checkpoint_path = std::env::var("MIGRATE_KEYS_CHECKPOINT")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(DEFAULT_CHECKPOINT_PATH));
+        let dry_run = std::env::args().any(|arg| arg == "--dry-run");
 
         Ok(Config {
             database_url,
@@ -336,7 +338,25 @@ impl Config {
             new_key,
             batch_size,
             checkpoint_path,
+            dry_run,
         })
+    }
+}
+
+/// Parse `--batch-size N` from argv, defaulting to `DEFAULT_BATCH_SIZE` when the flag is absent.
+/// A present-but-invalid value fails loudly rather than silently falling back to the default.
+fn parse_batch_size(args: impl Iterator<Item = String>) -> Result<i64> {
+    let mut args = args.skip_while(|a| a != "--batch-size");
+    if args.next().is_none() {
+        return Ok(DEFAULT_BATCH_SIZE);
+    }
+    let raw = args
+        .next()
+        .context("--batch-size must be a positive integer")?;
+    // LIMIT 0 returns an empty page, which the loop would misread as "migration complete".
+    match raw.parse::<i64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => anyhow::bail!("--batch-size must be a positive integer"),
     }
 }
 
@@ -354,4 +374,51 @@ fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> impl Iterator<Item = String> {
+        items.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn batch_size_absent_uses_default() {
+        assert_eq!(parse_batch_size(args(&[])).unwrap(), DEFAULT_BATCH_SIZE);
+        assert_eq!(
+            parse_batch_size(args(&["--dry-run"])).unwrap(),
+            DEFAULT_BATCH_SIZE
+        );
+    }
+
+    #[test]
+    fn batch_size_valid_is_parsed() {
+        assert_eq!(parse_batch_size(args(&["--batch-size", "100"])).unwrap(), 100);
+        assert_eq!(
+            parse_batch_size(args(&["--dry-run", "--batch-size", "7"])).unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn batch_size_non_numeric_is_rejected() {
+        let err = parse_batch_size(args(&["--batch-size", "abc"])).unwrap_err();
+        assert_eq!(err.to_string(), "--batch-size must be a positive integer");
+    }
+
+    #[test]
+    fn batch_size_missing_value_is_rejected() {
+        let err = parse_batch_size(args(&["--batch-size"])).unwrap_err();
+        assert_eq!(err.to_string(), "--batch-size must be a positive integer");
+    }
+
+    #[test]
+    fn batch_size_non_positive_is_rejected() {
+        for value in ["0", "-5"] {
+            let err = parse_batch_size(args(&["--batch-size", value])).unwrap_err();
+            assert_eq!(err.to_string(), "--batch-size must be a positive integer");
+        }
+    }
 }

@@ -10,6 +10,7 @@ authors.workspace = true
 
 [dependencies]
 octo-resilience.workspace = true
+octo-metrics.workspace = true
 octo-store.workspace = true
 reqwest.workspace = true
 hmac.workspace = true
@@ -26,4 +27,5 @@ uuid.workspace = true
 axum.workspace = true
 chrono.workspace = true
 dotenvy = "0.15"
+sqlx.workspace = true
 

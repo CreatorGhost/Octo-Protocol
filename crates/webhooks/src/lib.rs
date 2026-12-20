@@ -101,6 +101,7 @@ impl WebhookSender {
             store,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .unwrap_or_default(),
             retry_policy: default_retry_policy(),
@@ -272,6 +273,10 @@ impl WebhookSender {
         signature: &str,
         body_bytes: &[u8],
     ) -> AttemptOutcome {
+        if !is_safe_delivery_url(&ep.url).await {
+            tracing::warn!(endpoint_id = %ep.id, url = %redact_url(&ep.url), "webhook destination resolved to a non-public address");
+            return AttemptOutcome::default();
+        }
         let resp = self
             .http
             .post(&ep.url)
@@ -309,6 +314,39 @@ impl WebhookSender {
             retry_after,
             withdrawn: false,
         }
+    }
+}
+
+/// Re-resolve hostnames immediately before each attempt. This closes registration-to-delivery DNS
+/// rebinding; production egress policy must constrain the remaining resolver-to-connect window.
+async fn is_safe_delivery_url(url: &str) -> bool {
+    if !is_safe_url(url) {
+        return false;
+    }
+    if allow_local_webhooks() {
+        return true;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let lookup = tokio::net::lookup_host((host, port)).await;
+    match lookup {
+        Ok(addresses) => {
+            let resolved: Vec<_> = addresses.collect();
+            !resolved.is_empty()
+                && resolved.into_iter().all(|address| match address.ip() {
+                    IpAddr::V4(ip) => is_public_ipv4(ip),
+                    IpAddr::V6(ip) => is_public_ipv6(ip),
+                })
+        }
+        Err(_) => false,
     }
 }
 

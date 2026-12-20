@@ -1,18 +1,20 @@
-//! Address endpoints: generate a customer deposit address, list them with pagination.
+//! Address endpoints: generate a customer deposit address (singly or in an atomic batch), list
+//! them with pagination or look one up by `customer_ref`.
 //!
 //! Each address is returned in **both** forms — the muxed `M...` (default) and the
 //! `G...` + numeric `memo_id` fallback for senders that don't support muxed (see
 //! `docs/deposit-model.md`).
 
-use crate::auth::authorize_wallet;
+use crate::auth::{authorize_wallet, authorize_wallet_scope};
 use crate::error::{ApiError, ApiResult, Envelope};
 use crate::json::parse_optional;
-use crate::routes::wallets::ListParams;
 use crate::state::AppState;
+use crate::validation::{clean_optional, CUSTOMER_REF_MAX};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use octo_store::NewAddress;
 use octo_wallet_core::encode_muxed;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,12 +22,39 @@ use uuid::Uuid;
 /// Request body for creating an address.
 #[derive(Debug, Default, Deserialize)]
 pub struct CreateAddressRequest {
-    /// Opaque caller reference for their own user.
+    /// Opaque caller reference for their own user; unique per wallet.
     #[serde(default)]
     pub customer_ref: Option<String>,
     /// Arbitrary metadata echoed back in webhooks.
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
+}
+
+/// Hard cap on addresses per batch request: bounds lock hold time and per-request DB work.
+pub const MAX_BATCH_ADDRESSES: usize = 100;
+
+/// Request body for `POST /v1/wallets/{id}/addresses/batch`.
+#[derive(Debug, Default, Deserialize)]
+pub struct BatchCreateAddressRequest {
+    #[serde(default)]
+    pub addresses: Vec<CreateAddressRequest>,
+}
+
+/// Addresses created by one batch, in request order.
+#[derive(Debug, Serialize)]
+pub struct BatchAddressResponse {
+    pub data: Vec<AddressView>,
+}
+
+/// Query for `list_addresses`: pagination, or an exact `customer_ref` lookup.
+#[derive(Debug, Default, Deserialize)]
+pub struct AddressListParams {
+    /// Maximum rows to return (default 50, max 200).
+    pub limit: Option<i64>,
+    /// Cursor: return rows created before this id (exclusive).
+    pub before: Option<Uuid>,
+    /// Return only the address carrying this reference (zero or one row).
+    pub customer_ref: Option<String>,
 }
 
 /// An address in both deposit forms.
@@ -62,8 +91,9 @@ pub async fn create_address(
     body: Bytes,
 ) -> ApiResult<(StatusCode, Json<Envelope<AddressView>>)> {
     // Authorize via login JWT (wallet owner) or API key (key's wallet).
-    authorize_wallet(&headers, &state, wallet_id).await?;
+    authorize_wallet_scope(&headers, &state, wallet_id, "write").await?;
     let req: CreateAddressRequest = parse_optional(&body)?;
+    let customer_ref = clean_optional("customer_ref", req.customer_ref.as_deref(), CUSTOMER_REF_MAX)?;
 
     // Fetch the wallet to learn its base G... account (the muxed addresses encode it).
     let wallet = state.store().get_wallet(wallet_id).await?;
@@ -84,10 +114,10 @@ pub async fn create_address(
                 let id_u64 = u64::try_from(id).map_err(|_| ())?;
                 encode_muxed(&base, id_u64).map_err(|_| ())
             },
-            req.customer_ref.as_deref(),
+            customer_ref.as_deref(),
             metadata,
         )
-        .await?;
+        .await?; // duplicate customer_ref -> 409
 
     if let Some(uid) = wallet.user_id {
         crate::audit::record(
@@ -115,13 +145,105 @@ pub async fn create_address(
     Ok((status, json))
 }
 
+/// `POST /v1/wallets/{id}/addresses/batch` — allocate up to [`MAX_BATCH_ADDRESSES`] addresses
+/// atomically: either every address is created or none is.
+pub async fn create_addresses_batch(
+    State(state): State<AppState>,
+    Path(wallet_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<(StatusCode, Json<Envelope<BatchAddressResponse>>)> {
+    authorize_wallet_scope(&headers, &state, wallet_id, "write").await?;
+    let req: BatchCreateAddressRequest = parse_optional(&body)?;
+    if req.addresses.is_empty() {
+        return Err(ApiError::BadRequest("addresses must contain at least one entry".into()));
+    }
+    if req.addresses.len() > MAX_BATCH_ADDRESSES {
+        return Err(ApiError::BadRequest(format!(
+            "at most {MAX_BATCH_ADDRESSES} addresses may be allocated per request"
+        )));
+    }
+
+    // Validate everything up front so a bad entry fails the batch before any id is reserved.
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(req.addresses.len());
+    for (i, entry) in req.addresses.into_iter().enumerate() {
+        let customer_ref = clean_optional(
+            &format!("addresses[{i}].customer_ref"),
+            entry.customer_ref.as_deref(),
+            CUSTOMER_REF_MAX,
+        )?;
+        if let Some(r) = &customer_ref {
+            if !seen.insert(r.clone()) {
+                return Err(ApiError::ConflictWith(format!(
+                    "addresses[{i}].customer_ref duplicates an earlier entry in this batch"
+                )));
+            }
+        }
+        items.push((customer_ref, entry.metadata.unwrap_or_else(|| serde_json::json!({}))));
+    }
+
+    let wallet = state.store().get_wallet(wallet_id).await?;
+    if wallet.is_archived() {
+        return Err(ApiError::Forbidden("wallet is archived".into()));
+    }
+    let base = wallet.stellar_account_g.clone();
+
+    // One transaction: contiguous id block under the wallet row lock, rolled back on any failure.
+    let addresses = state
+        .store()
+        .allocate_addresses(
+            wallet_id,
+            |id| {
+                let id_u64 = u64::try_from(id).map_err(|_| ())?;
+                encode_muxed(&base, id_u64).map_err(|_| ())
+            },
+            items
+                .iter()
+                .map(|(customer_ref, metadata)| NewAddress {
+                    customer_ref: customer_ref.as_deref(),
+                    metadata: metadata.clone(),
+                })
+                .collect(),
+        )
+        .await?; // duplicate customer_ref -> 409, nothing persisted
+
+    if let Some(uid) = wallet.user_id {
+        crate::audit::record(
+            &state,
+            uid,
+            &format!("generated {} deposit addresses", addresses.len()),
+            crate::audit::category::ADDRESS,
+            Some(&wallet_id.to_string()),
+            &headers,
+        )
+        .await;
+    }
+
+    // Brand-new addresses have no deposits yet, so received_stroops is always 0.
+    let data = addresses
+        .into_iter()
+        .map(|a| AddressView {
+            id: a.id,
+            customer_ref: a.customer_ref,
+            muxed_address: a.muxed_address,
+            base_address: wallet.stellar_account_g.clone(),
+            memo_id: a.muxed_id,
+            metadata: a.metadata,
+            received_stroops: 0,
+        })
+        .collect();
+    let (status, json) = Envelope::created(BatchAddressResponse { data });
+    Ok((status, json))
+}
+
 /// `GET /v1/wallets/{id}/addresses` — list deposit addresses for a wallet, with optional
-/// `?limit=` and `?before=` cursor pagination.
+/// `?limit=` and `?before=` cursor pagination, or `?customer_ref=` to look one up by reference.
 pub async fn list_addresses(
     State(state): State<AppState>,
     Path(wallet_id): Path<Uuid>,
     headers: HeaderMap,
-    Query(q): Query<ListParams>,
+    Query(q): Query<AddressListParams>,
 ) -> ApiResult<Json<Envelope<AddressListResponse>>> {
     authorize_wallet(&headers, &state, wallet_id).await?;
     let wallet = state.store().get_wallet(wallet_id).await?;
@@ -130,11 +252,22 @@ pub async fn list_addresses(
 
     let limit = crate::routes::wallets::validated_limit(q.limit)?;
 
-    // Fetch limit+1 to detect whether a next page exists.
-    let rows = state
-        .store()
-        .list_addresses(wallet_id, limit + 1, q.before)
-        .await?;
+    // Lookup by reference is an indexed exact match, scoped to this wallet only.
+    let rows = match clean_optional("customer_ref", q.customer_ref.as_deref(), CUSTOMER_REF_MAX)? {
+        Some(customer_ref) => state
+            .store()
+            .address_by_customer_ref(wallet_id, &customer_ref)
+            .await?
+            .into_iter()
+            .collect(),
+        // Fetch limit+1 to detect whether a next page exists.
+        None => {
+            state
+                .store()
+                .list_addresses(wallet_id, limit + 1, q.before)
+                .await?
+        }
+    };
 
     let has_more = rows.len() > limit as usize;
     let mut items = rows;

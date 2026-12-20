@@ -1,6 +1,5 @@
 [package]
 name = "octo-resilience"
-description = "Shared retry/backoff and circuit-breaker primitives for Horizon HTTP calls."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,9 +8,10 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+rand.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+proptest.workspace = true
