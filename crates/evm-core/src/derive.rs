@@ -41,6 +41,9 @@ pub const EVM_ACCOUNT: u32 = 0;
 /// `0` is the "external" chain, used for receiving addresses.
 pub const EVM_CHANGE_EXTERNAL: u32 = 0;
 
+/// First index of the hardened range (`2^31`); indices at or above it are invalid here.
+const HARDENED_OFFSET: u32 = 0x8000_0000;
+
 /// Build the BIP-44 derivation path `m/44'/60'/0'/0/{index}`.
 ///
 /// The first three levels are hardened; the change and index levels are not.
@@ -50,6 +53,12 @@ pub const EVM_CHANGE_EXTERNAL: u32 = 0;
 /// Returns [`EvmCoreError::Derivation`] if `index` is not a valid non-hardened
 /// child number (`index >= 2^31`).
 pub fn evm_derivation_path(index: u32) -> Result<DerivationPath, EvmCoreError> {
+    // Reject first: a hardened-bit index would silently become a hardened child.
+    if index >= HARDENED_OFFSET {
+        return Err(EvmCoreError::Derivation(format!(
+            "index {index} is outside the non-hardened range"
+        )));
+    }
     // Construct the path from components rather than parsing a string, and
     // avoid `expect` on principle in a key-handling crate: every child number
     // is validated and failures are surfaced as a typed error.
@@ -63,10 +72,28 @@ pub fn evm_derivation_path(index: u32) -> Result<DerivationPath, EvmCoreError> {
     ];
     let mut path = DerivationPath::default();
     for child in children {
-        let child = child.map_err(|_| EvmCoreError::Derivation)?;
+        let child = child.map_err(|e| EvmCoreError::Derivation(e.to_string()))?;
         path.push(child);
     }
     Ok(path)
+}
+
+/// Word counts permitted by BIP-39 (128 to 256 bits of entropy).
+const VALID_MNEMONIC_WORD_COUNTS: [usize; 5] = [12, 15, 18, 21, 24];
+
+/// Reject a mnemonic whose word count BIP-39 does not allow.
+///
+/// Checks the count only; wordlist and checksum are validated by the BIP-39 parser.
+/// Call this before any seed or key is built. The error reports the count, never the phrase.
+pub fn validate_mnemonic_word_count(phrase: &str) -> Result<(), EvmCoreError> {
+    let words = phrase.split_whitespace().count();
+    if VALID_MNEMONIC_WORD_COUNTS.contains(&words) {
+        Ok(())
+    } else {
+        Err(EvmCoreError::Derivation(format!(
+            "mnemonic has {words} words; expected 12, 15, 18, 21 or 24"
+        )))
+    }
 }
 
 /// Derive the secp256k1 signing key for `index` from a BIP-39 seed.
@@ -78,7 +105,8 @@ pub fn evm_derivation_path(index: u32) -> Result<DerivationPath, EvmCoreError> {
 /// that seed handling stays in one place.
 pub fn derive_signing_key(seed: &[u8], index: u32) -> Result<Zeroizing<SigningKey>, EvmCoreError> {
     let path = evm_derivation_path(index)?;
-    let xprv = XPrv::derive_from_path(seed, &path).map_err(|_| EvmCoreError::Derivation)?;
+    let xprv = XPrv::derive_from_path(seed, &path)
+        .map_err(|e| EvmCoreError::Derivation(e.to_string()))?;
 
     // `XPrv::private_key()` returns the 32-byte scalar. Validate it is a
     // canonical, in-range secp256k1 scalar before constructing a signing key.
@@ -93,7 +121,8 @@ pub fn derive_signing_key(seed: &[u8], index: u32) -> Result<Zeroizing<SigningKe
 /// slice into a signing key. `SigningKey::from_bytes` rejects zero and
 /// out-of-range scalars; we surface that as a typed error rather than panicking.
 pub fn signing_key_from_bytes(bytes: &[u8]) -> Result<Zeroizing<SigningKey>, EvmCoreError> {
-    let key = SigningKey::from_slice(bytes).map_err(|_| EvmCoreError::InvalidSecretKey)?;
+    let key = SigningKey::from_slice(bytes)
+        .map_err(|_| EvmCoreError::Derivation("secret is not a valid secp256k1 scalar".into()))?;
     Ok(Zeroizing::new(key))
 }
 
@@ -102,6 +131,69 @@ mod tests {
     use super::*;
     use crate::address::address_from_signing_key;
     use zeroize::Zeroize;
+
+    // Boundary tests for the non-hardened index range `0..2^31`.
+    #[test]
+    fn evm_derivation_path_index_boundaries() {
+        // Largest valid non-hardened index.
+        let max_valid = evm_derivation_path(0x7FFF_FFFF).unwrap();
+        assert_eq!(max_valid.to_string(), "m/44'/60'/0'/0/2147483647");
+
+        // Smallest invalid index (would set the hardened bit).
+        assert!(matches!(
+            evm_derivation_path(0x8000_0000),
+            Err(EvmCoreError::Derivation(_))
+        ));
+        assert!(matches!(
+            evm_derivation_path(u32::MAX),
+            Err(EvmCoreError::Derivation(_))
+        ));
+    }
+
+    #[test]
+    fn derive_signing_key_rejects_out_of_range_index() {
+        let seed = hex::decode(TEST_MNEMONIC_SEED_HEX).unwrap();
+
+        assert!(matches!(
+            derive_signing_key(&seed, 0x8000_0000),
+            Err(EvmCoreError::Derivation(_))
+        ));
+        assert!(derive_signing_key(&seed, 0).is_ok());
+    }
+
+    #[test]
+    fn validate_mnemonic_word_count_accepts_bip39_lengths() {
+        for words in [12usize, 15, 18, 21, 24] {
+            let phrase = vec!["abandon"; words].join(" ");
+            assert!(validate_mnemonic_word_count(&phrase).is_ok(), "{words} words");
+        }
+        // Extra whitespace does not change the word count.
+        let spaced = format!("  {}  ", vec!["abandon"; 12].join("   "));
+        assert!(validate_mnemonic_word_count(&spaced).is_ok());
+    }
+
+    #[test]
+    fn validate_mnemonic_word_count_rejects_other_lengths() {
+        for words in [0usize, 1, 11, 13, 14, 16, 23, 25, 48] {
+            let phrase = vec!["abandon"; words].join(" ");
+            assert!(
+                matches!(
+                    validate_mnemonic_word_count(&phrase),
+                    Err(EvmCoreError::Derivation(_))
+                ),
+                "{words} words"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_mnemonic_word_count_error_omits_phrase() {
+        let err = validate_mnemonic_word_count("abandon abandon abandon").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "derivation error: mnemonic has 3 words; expected 12, 15, 18, 21 or 24"
+        );
+    }
 
     // ---------------------------------------------------------------------
     // BIP-32 Test Vector 1

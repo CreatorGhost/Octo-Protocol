@@ -871,3 +871,170 @@ mod tests {
         }
     }
 }
+
+/// Zeroization of secret-bearing buffers (success and failure paths).
+///
+/// The crate forbids `unsafe`, so freed memory cannot be inspected. Instead these tests exercise
+/// the same `Zeroize` path that `Zeroizing`'s `Drop` runs and assert the buffers are observably
+/// wiped, and that every secret-bearing return type stays wrapped in `Zeroizing`.
+#[cfg(test)]
+mod zeroization_tests {
+    use super::*;
+    use zeroize::Zeroize;
+
+    const CTX: &[u8] = b"octo:testnet";
+    const SECRET: [u8; 32] = [0xA7; 32];
+
+    fn fixed_key() -> [u8; MASTER_KEY_LEN] {
+        let mut k = [0u8; MASTER_KEY_LEN];
+        for (i, b) in k.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(1);
+        }
+        k
+    }
+
+    #[test]
+    fn derived_subkey_is_zeroizing_and_wipes_to_all_zero() {
+        let salt = [0x11u8; SALT_LEN];
+        let mut subkey: Zeroizing<[u8; 32]> =
+            derive_subkey(&fixed_key(), &salt, CTX).expect("hkdf expand");
+        assert!(subkey.iter().any(|b| *b != 0), "derived key must not start out zeroed");
+
+        subkey.zeroize();
+
+        assert!(subkey.iter().all(|b| *b == 0), "subkey must be all zero after zeroize");
+    }
+
+    #[test]
+    fn open_returns_plaintext_that_wipes_on_zeroize() {
+        let mk = fixed_key();
+        let sealed = seal(&mk, &SECRET, CTX).expect("seal");
+
+        let mut plaintext: Zeroizing<Vec<u8>> = open(&mk, &sealed, CTX).expect("open");
+        assert_eq!(plaintext.as_slice(), &SECRET);
+
+        plaintext.zeroize();
+
+        assert!(plaintext.is_empty(), "zeroize must clear the plaintext buffer");
+    }
+
+    #[test]
+    fn open_with_account_id_plaintext_wipes_on_zeroize() {
+        let mk = fixed_key();
+        let sealed = seal_with_account_id(&mk, &SECRET, CTX, "GACCOUNT").expect("seal");
+
+        let mut plaintext: Zeroizing<Vec<u8>> =
+            open_with_account_id(&mk, &sealed, CTX, "GACCOUNT").expect("open");
+        assert_eq!(plaintext.as_slice(), &SECRET);
+
+        plaintext.zeroize();
+
+        assert!(plaintext.is_empty());
+    }
+
+    #[test]
+    fn failed_open_yields_no_plaintext_and_no_secret_in_the_error() {
+        let mk = fixed_key();
+        let sealed = seal(&mk, &SECRET, CTX).expect("seal");
+        let mut wrong = fixed_key();
+        wrong[0] ^= 0xFF;
+
+        let err = open(&wrong, &sealed, CTX).expect_err("wrong key must not open");
+
+        assert!(matches!(err, CryptoError::DecryptionFailed));
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("167"), "error must not echo secret bytes: {rendered}");
+        assert!(!rendered.to_lowercase().contains("a7a7"), "error must not echo secret bytes");
+    }
+
+    #[test]
+    fn failed_open_on_tampered_ciphertext_returns_only_a_coarse_error() {
+        let mk = fixed_key();
+        let mut sealed = seal(&mk, &SECRET, CTX).expect("seal");
+        sealed.ciphertext[0] ^= 0x01;
+
+        let err = open(&mk, &sealed, CTX).expect_err("tampered ciphertext must not open");
+
+        assert!(matches!(err, CryptoError::DecryptionFailed));
+        assert_eq!(
+            err.to_string(),
+            "decryption failed: ciphertext could not be authenticated"
+        );
+    }
+
+    #[test]
+    fn rejected_schemes_never_reach_decryption_or_expose_plaintext() {
+        let mk = fixed_key();
+        let sealed = seal(&mk, &SECRET, CTX).expect("seal");
+
+        let mut unknown = sealed.clone();
+        unknown.scheme = 9;
+        assert!(matches!(
+            open(&mk, &unknown, CTX),
+            Err(CryptoError::UnknownScheme(9))
+        ));
+
+        let bound = seal_with_account_id(&mk, &SECRET, CTX, "GACCOUNT").expect("seal");
+        assert!(matches!(
+            open(&mk, &bound, CTX),
+            Err(CryptoError::AccountIdentityRequired)
+        ));
+        assert!(matches!(
+            open_with_account_id(&mk, &bound, CTX, ""),
+            Err(CryptoError::AccountIdentityRequired)
+        ));
+    }
+
+    #[test]
+    fn reseal_failure_leaves_no_recoverable_result() {
+        let old = fixed_key();
+        let mut wrong_old = fixed_key();
+        wrong_old[31] ^= 0xFF;
+        let new = [0x42u8; MASTER_KEY_LEN];
+        let sealed = seal(&old, &SECRET, CTX).expect("seal");
+
+        let err = reseal(&wrong_old, &new, &sealed, CTX).expect_err("wrong old key");
+
+        assert!(matches!(err, CryptoError::DecryptionFailed));
+    }
+
+    #[test]
+    fn reseal_output_opens_to_the_same_secret_under_the_new_key_only() {
+        let old = fixed_key();
+        let new = [0x42u8; MASTER_KEY_LEN];
+        let sealed = seal(&old, &SECRET, CTX).expect("seal");
+
+        let resealed = reseal(&old, &new, &sealed, CTX).expect("reseal");
+
+        let mut recovered = open(&new, &resealed, CTX).expect("open under new key");
+        assert_eq!(recovered.as_slice(), &SECRET);
+        recovered.zeroize();
+        assert!(recovered.is_empty());
+        assert!(open(&old, &resealed, CTX).is_err());
+    }
+
+    #[test]
+    fn invalid_master_key_error_reports_lengths_never_key_bytes() {
+        let short = [0x5Au8; 31];
+
+        let err = master_key_from_slice(&short).expect_err("31 bytes is not a master key");
+
+        assert_eq!(
+            err.to_string(),
+            "invalid master key length: expected 32 bytes, got 31"
+        );
+        assert!(!format!("{err:?}").contains("90"), "Debug must not echo key bytes");
+    }
+
+    #[test]
+    fn self_test_rejects_an_all_zero_key_with_a_stage_name_only() {
+        let err = self_test(&[0u8; MASTER_KEY_LEN]).expect_err("all-zero key must fail");
+
+        assert!(matches!(err, CryptoError::SelfTestFailed(_)));
+        assert_eq!(
+            err.to_string(),
+            "crypto self-test failed: master key is all zero bytes"
+        );
+        assert!(self_test(&fixed_key()).is_ok());
+    }
+}

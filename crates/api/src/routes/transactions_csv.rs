@@ -13,7 +13,9 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use octo_store::{Store, Transaction, TransactionFilter};
+use chrono::{DateTime, Utc};
+use octo_store::{Store, StoreError, Transaction, TransactionFilter};
+use std::future::Future;
 use uuid::Uuid;
 
 /// Rows per database round-trip; also the upper bound on rows held in memory at once.
@@ -33,7 +35,8 @@ pub async fn export_transactions_csv(
     // Identical authorization to `list_transactions` (login owner or read-scoped API key).
     authorize_wallet(&headers, &state, id).await?;
     let _ = state.store().get_wallet(id).await?;
-    let filter = f.validate()?;
+    // Pin the export to rows created before now, so inserts made while it streams stay out of it.
+    let filter = pin_to_snapshot(f.validate()?, Utc::now());
 
     // Exports scan the whole history, so cap how often one wallet can start them.
     if !state
@@ -51,7 +54,17 @@ pub async fn export_transactions_csv(
         ));
     }
 
-    let body = Body::from_stream(csv_stream(state.store().clone(), id, filter));
+    let store = state.store().clone();
+    let page = move |before: Option<Uuid>| {
+        let store = store.clone();
+        let filter = filter.clone();
+        async move {
+            store
+                .list_transactions_page(id, &filter, BATCH_SIZE, before)
+                .await
+        }
+    };
+    let body = Body::from_stream(csv_stream(id, page));
     let mut resp = body.into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -69,6 +82,12 @@ pub async fn export_transactions_csv(
     Ok(resp)
 }
 
+/// Cap the exclusive upper bound at `as_of`, so the export is a fixed set however long it streams.
+fn pin_to_snapshot(mut filter: TransactionFilter, as_of: DateTime<Utc>) -> TransactionFilter {
+    filter.to = Some(filter.to.map_or(as_of, |to| to.min(as_of)));
+    filter
+}
+
 /// Where the export is: header not yet sent, mid-history after a cursor, or finished.
 enum Cursor {
     Start,
@@ -77,27 +96,33 @@ enum Cursor {
 }
 
 /// Lazily yield the header then one CSV chunk per batch; only polled as the client reads.
-fn csv_stream(
-    store: Store,
+///
+/// `page` fetches one keyset batch given the cursor (`None` = first batch).
+fn csv_stream<F, Fut>(
     wallet_id: Uuid,
-    filter: TransactionFilter,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
+    mut page: F,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>
+where
+    F: FnMut(Option<Uuid>) -> Fut,
+    Fut: Future<Output = Result<Vec<Transaction>, StoreError>>,
+{
     futures_util::stream::unfold(Cursor::Start, move |cursor| {
-        let store = store.clone();
-        let filter = filter.clone();
+        // Start the fetch here, not inside the future, so `page` is never borrowed across an await.
+        let fetch = match cursor {
+            Cursor::After(before) => Some(page(before)),
+            Cursor::Start | Cursor::Done => None,
+        };
         async move {
-            let before = match cursor {
-                Cursor::Start => {
-                    let header = Bytes::from_static(HEADER_ROW.as_bytes());
-                    return Some((Ok(header), Cursor::After(None)));
-                }
-                Cursor::After(before) => before,
-                Cursor::Done => return None,
+            let Some(fetch) = fetch else {
+                return match cursor {
+                    Cursor::Start => {
+                        let header = Bytes::from_static(HEADER_ROW.as_bytes());
+                        Some((Ok(header), Cursor::After(None)))
+                    }
+                    _ => None,
+                };
             };
-            let rows = match store
-                .list_transactions_page(wallet_id, &filter, BATCH_SIZE, before)
-                .await
-            {
+            let rows = match fetch.await {
                 Ok(rows) => rows,
                 // Headers are already sent: abort the body so the client sees a broken download,
                 // never a silently truncated file that looks complete.
@@ -191,6 +216,22 @@ mod tests {
     }
 
     #[test]
+    fn export_is_pinned_to_request_time() {
+        let now = Utc::now();
+        let later = now + chrono::Duration::seconds(60);
+        let earlier = now - chrono::Duration::seconds(60);
+
+        let open = pin_to_snapshot(TransactionFilter::default(), now);
+        assert_eq!(open.to, Some(now));
+
+        let beyond = TransactionFilter { to: Some(later), ..Default::default() };
+        assert_eq!(pin_to_snapshot(beyond, now).to, Some(now));
+
+        let before = TransactionFilter { to: Some(earlier), ..Default::default() };
+        assert_eq!(pin_to_snapshot(before, now).to, Some(earlier));
+    }
+
+    #[test]
     fn plain_values_pass_through() {
         assert_eq!(text_cell("USDC"), "USDC");
         assert_eq!(text_cell(""), "");
@@ -203,5 +244,81 @@ mod tests {
         assert_eq!(text_cell("a,b"), "\"a,b\"");
         assert_eq!(text_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(text_cell("=a,b"), "\"'=a,b\"");
+    }
+
+    fn sample_tx() -> Transaction {
+        Transaction {
+            id: Uuid::new_v4(),
+            wallet_id: Uuid::nil(),
+            address_id: None,
+            direction: "deposit".into(),
+            asset_code: "XLM".into(),
+            asset_issuer: None,
+            amount_stroops: 1,
+            source_account: None,
+            destination_account: None,
+            stellar_tx_hash: None,
+            operation_index: None,
+            horizon_op_id: None,
+            ledger: None,
+            memo_id: None,
+            status: "confirmed".into(),
+            reference: None,
+            metadata: serde_json::Value::Null,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// Drain the stream into its items.
+    async fn collect(
+        stream: impl futures_util::Stream<Item = Result<Bytes, std::io::Error>>,
+    ) -> Vec<Result<Bytes, std::io::Error>> {
+        futures_util::StreamExt::collect(stream).await
+    }
+
+    #[tokio::test]
+    async fn empty_history_is_header_only() {
+        let items = collect(csv_stream(Uuid::nil(), |_| async { Ok(Vec::new()) })).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].as_ref().unwrap(), HEADER_ROW.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn short_final_batch_completes_successfully() {
+        let items = collect(csv_stream(Uuid::nil(), |_| async { Ok(vec![sample_tx()]) })).await;
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(Result::is_ok));
+    }
+
+    #[tokio::test]
+    async fn first_batch_failure_aborts_after_header() {
+        let items = collect(csv_stream(Uuid::nil(), |_| async {
+            Err::<Vec<Transaction>, _>(StoreError::NotFound)
+        }))
+        .await;
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_ok());
+        assert!(items[1].is_err(), "a failed batch must surface as an error, not success");
+    }
+
+    #[tokio::test]
+    async fn late_batch_failure_is_not_reported_as_complete() {
+        // First batch is full, so the stream must continue; the second fetch fails.
+        let mut calls = 0;
+        let page = move |_: Option<Uuid>| {
+            calls += 1;
+            let call = calls;
+            async move {
+                if call == 1 {
+                    Ok((0..BATCH_SIZE).map(|_| sample_tx()).collect::<Vec<Transaction>>())
+                } else {
+                    Err(StoreError::NotFound)
+                }
+            }
+        };
+        let items = collect(csv_stream(Uuid::nil(), page)).await;
+        assert_eq!(items.len(), 3, "header, one full chunk, then the error");
+        assert!(items[1].is_ok());
+        assert!(items[2].is_err());
     }
 }

@@ -12,7 +12,7 @@ publish = false
 [dependencies]
 octo-crypto = { path = "../crypto" }
 zeroize = { version = "1", features = ["zeroize_derive"] }
-thiserror = "1"
+thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 hex = "0.4"
 subtle = "2"

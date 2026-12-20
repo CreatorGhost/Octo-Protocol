@@ -19,7 +19,7 @@ This document is the authoritative reference for every environment variable read
 | `DB_MAX_CONNECTIONS` | Maximum number of connections in the database pool. See [ha-topology.md](ha-topology.md) for sizing guidance. | `10` | optional | no |
 | `DB_ACQUIRE_TIMEOUT_SECS` | Seconds to wait for a pooled database connection before failing. See [ha-topology.md](ha-topology.md). | `30` | optional | no |
 | `DB_IDLE_TIMEOUT_SECS` | Seconds after which an idle pooled connection is closed. See [ha-topology.md](ha-topology.md). | `600` | optional | no |
-| `DB_STATEMENT_TIMEOUT_SECS` | Per-statement timeout in seconds applied to database queries. See [ha-topology.md](ha-topology.md). | `30` | optional | no |
+| `DB_STATEMENT_TIMEOUT_SECS` | Per-statement timeout in seconds (`0` disables; max `2147483`, Postgres' limit) applied to database queries. See [ha-topology.md](ha-topology.md). | `30` | optional | no |
 | `RATE_LIMIT_BACKEND` | Selects the rate-limiting backend (`memory` or `postgres`). See [ha-topology.md](ha-topology.md) for multi-instance deployments. | `memory` | optional | no |
 | `MASTER_KEY` | Primary key material used to encrypt sensitive data at rest. Must be high-entropy; rejected on mainnet if it looks like a placeholder. | none | always | yes |
 | `MASTER_KEY_NEXT` | Next master key, set during key rotation so data can be re-encrypted before switching `MASTER_KEY`. | none | optional | yes |
@@ -40,7 +40,7 @@ This document is the authoritative reference for every environment variable read
 | `INGEST_INTERVAL_SECS` | Seconds between ingestion polling cycles. Must be an integer `>= 1`; malformed or out-of-range values abort startup. | `5` | optional | no |
 | `INGEST_PAGE_LIMIT` | Maximum number of records fetched per ingestion page. Must be an integer in `1..=200`; malformed or out-of-range values abort startup. | `200` | optional | no |
 | `INGEST_LOCK_RETRY_SECS` | Seconds to wait before retrying acquisition of the ingestion advisory lock. See [ha-topology.md](ha-topology.md). | `10` | optional | no |
-| `SHUTDOWN_DRAIN_TIMEOUT_SECS` | Seconds to allow in-flight requests to drain during graceful shutdown. Must be an integer `>= 1`; malformed or out-of-range values abort startup. | `30` | optional | no |
+| `SHUTDOWN_DRAIN_TIMEOUT_SECS` | Upper bound, in seconds, on graceful shutdown: in-flight requests, the current ingest tick, and runtime teardown. Stalled background tasks are force-stopped when it elapses. Must be an integer `>= 1`; malformed or out-of-range values abort startup. | `25` | optional | no |
 | `ALLOWED_ORIGINS` | Comma-separated list of origins permitted by CORS. | none (CORS disabled) | optional | no |
 | `TRUSTED_PROXY_CIDRS` | Comma-separated list of CIDR ranges of trusted reverse proxies, used to resolve client IPs from forwarding headers. | none | optional | no |
 | `HORIZON_TIMEOUT_SECS` | Timeout in seconds for requests to the Horizon API. | `30` | optional | no |

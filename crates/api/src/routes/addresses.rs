@@ -4,6 +4,20 @@
 //! Each address is returned in **both** forms — the muxed `M...` (default) and the
 //! `G...` + numeric `memo_id` fallback for senders that don't support muxed (see
 //! `docs/deposit-model.md`).
+//!
+//! # Accepted `customer_ref` syntax
+//!
+//! `customer_ref` is an opaque caller identifier. The same validator is applied on create
+//! (single and batch) and on lookup so that a reference can never be persisted under one
+//! normalization and matched under another. A reference is accepted only when it:
+//!
+//! - is non-empty and at most [`CUSTOMER_REF_MAX`] characters long;
+//! - contains only ASCII alphanumerics and the separators `-`, `_`, `.`, `:`;
+//! - has no leading or trailing whitespace, no internal whitespace, and no control characters;
+//! - does not start or end with a separator, and contains no repeated separators (`--`, `..`, ...).
+//!
+//! Anything else is rejected with the stable `400 Bad Request` envelope before any persistence or
+//! matching happens. Accepted values are stored verbatim (no case folding or trimming).
 
 use crate::auth::{authorize_wallet, authorize_wallet_scope};
 use crate::error::{ApiError, ApiResult, Envelope};
@@ -83,6 +97,52 @@ pub struct AddressListResponse {
     pub next_cursor: Option<Uuid>,
 }
 
+/// Characters permitted inside a `customer_ref` besides ASCII alphanumerics.
+const CUSTOMER_REF_SEPARATORS: [char; 4] = ['-', '_', '.', ':'];
+
+/// Shared validator for `customer_ref` on every create and lookup path.
+///
+/// Returns the canonical (verbatim) reference on success, or the stable bad-request envelope on
+/// failure. See the module docs for the accepted syntax.
+pub fn validate_customer_ref(field: &str, raw: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Err(ApiError::BadRequest(format!("{field} must not be empty")));
+    }
+    if value.chars().count() > CUSTOMER_REF_MAX {
+        return Err(ApiError::BadRequest(format!(
+            "{field} must be at most {CUSTOMER_REF_MAX} characters"
+        )));
+    }
+    let mut prev_sep = false;
+    for (idx, ch) in value.chars().enumerate() {
+        if ch.is_ascii_alphanumeric() {
+            prev_sep = false;
+            continue;
+        }
+        if CUSTOMER_REF_SEPARATORS.contains(&ch) {
+            if idx == 0 || prev_sep {
+                return Err(ApiError::BadRequest(format!(
+                    "{field} must not start with or repeat separators"
+                )));
+            }
+            prev_sep = true;
+            continue;
+        }
+        return Err(ApiError::BadRequest(format!(
+            "{field} contains an unsupported character"
+        )));
+    }
+    if prev_sep {
+        return Err(ApiError::BadRequest(format!(
+            "{field} must not end with a separator"
+        )));
+    }
+    Ok(Some(value.to_string()))
+}
+
 /// `POST /v1/wallets/{id}/addresses`
 pub async fn create_address(
     State(state): State<AppState>,
@@ -93,7 +153,7 @@ pub async fn create_address(
     // Authorize via login JWT (wallet owner) or API key (key's wallet).
     authorize_wallet_scope(&headers, &state, wallet_id, "write").await?;
     let req: CreateAddressRequest = parse_optional(&body)?;
-    let customer_ref = clean_optional("customer_ref", req.customer_ref.as_deref(), CUSTOMER_REF_MAX)?;
+    let customer_ref = validate_customer_ref("customer_ref", req.customer_ref.as_deref())?;
 
     // Fetch the wallet to learn its base G... account (the muxed addresses encode it).
     let wallet = state.store().get_wallet(wallet_id).await?;
@@ -168,10 +228,9 @@ pub async fn create_addresses_batch(
     let mut seen = std::collections::HashSet::new();
     let mut items = Vec::with_capacity(req.addresses.len());
     for (i, entry) in req.addresses.into_iter().enumerate() {
-        let customer_ref = clean_optional(
+        let customer_ref = validate_customer_ref(
             &format!("addresses[{i}].customer_ref"),
             entry.customer_ref.as_deref(),
-            CUSTOMER_REF_MAX,
         )?;
         if let Some(r) = &customer_ref {
             if !seen.insert(r.clone()) {
@@ -212,24 +271,23 @@ pub async fn create_addresses_batch(
         crate::audit::record(
             &state,
             uid,
-            &format!("generated {} deposit addresses", addresses.len()),
+            "generated deposit addresses",
             crate::audit::category::ADDRESS,
-            Some(&wallet_id.to_string()),
+            wallet.label.as_deref(),
             &headers,
         )
         .await;
     }
 
-    // Brand-new addresses have no deposits yet, so received_stroops is always 0.
     let data = addresses
         .into_iter()
-        .map(|a| AddressView {
-            id: a.id,
-            customer_ref: a.customer_ref,
-            muxed_address: a.muxed_address,
+        .map(|address| AddressView {
+            id: address.id,
+            customer_ref: address.customer_ref,
+            muxed_address: address.muxed_address,
             base_address: wallet.stellar_account_g.clone(),
-            memo_id: a.muxed_id,
-            metadata: a.metadata,
+            memo_id: address.muxed_id,
+            metadata: address.metadata,
             received_stroops: 0,
         })
         .collect();
@@ -237,74 +295,107 @@ pub async fn create_addresses_batch(
     Ok((status, json))
 }
 
-/// `GET /v1/wallets/{id}/addresses` — list deposit addresses for a wallet, with optional
-/// `?limit=` and `?before=` cursor pagination, or `?customer_ref=` to look one up by reference.
+/// `GET /v1/wallets/{id}/addresses` — paginated list, or exact `customer_ref` lookup.
 pub async fn list_addresses(
     State(state): State<AppState>,
     Path(wallet_id): Path<Uuid>,
     headers: HeaderMap,
-    Query(q): Query<AddressListParams>,
+    Query(params): Query<AddressListParams>,
 ) -> ApiResult<Json<Envelope<AddressListResponse>>> {
-    authorize_wallet(&headers, &state, wallet_id).await?;
+    authorize_wallet_scope(&headers, &state, wallet_id, "read").await?;
+    let customer_ref = validate_customer_ref("customer_ref", params.customer_ref.as_deref())?;
+
     let wallet = state.store().get_wallet(wallet_id).await?;
-    // Every address view echoes the wallet's base (G...) account alongside its muxed form.
     let base = wallet.stellar_account_g.clone();
 
-    let limit = crate::routes::wallets::validated_limit(q.limit)?;
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
+    let rows = state
+        .store()
+        .list_addresses(wallet_id, customer_ref.as_deref(), params.before, limit)
+        .await?;
 
-    // Lookup by reference is an indexed exact match, scoped to this wallet only.
-    let rows = match clean_optional("customer_ref", q.customer_ref.as_deref(), CUSTOMER_REF_MAX)? {
-        Some(customer_ref) => state
-            .store()
-            .address_by_customer_ref(wallet_id, &customer_ref)
-            .await?
-            .into_iter()
-            .collect(),
-        // Fetch limit+1 to detect whether a next page exists.
-        None => {
-            state
-                .store()
-                .list_addresses(wallet_id, limit + 1, q.before)
-                .await?
-        }
-    };
-
-    let has_more = rows.len() > limit as usize;
-    let mut items = rows;
-    if has_more {
-        items.truncate(limit as usize);
-    }
-    let next_cursor = if has_more {
-        items.last().map(|a| a.id)
+    let next_cursor = if rows.len() as i64 == limit {
+        rows.last().map(|a| a.id)
     } else {
         None
     };
-
-    // One batched query for all rows on this page instead of N — see
-    // Store::sum_deposits_for_addresses.
-    let ids: Vec<Uuid> = items.iter().map(|a| a.id).collect();
-    let totals = state
-        .store()
-        .sum_deposits_for_addresses(&ids)
-        .await
-        .map_err(|_| crate::error::ApiError::Internal)?;
-    let totals: std::collections::HashMap<Uuid, i64> = totals.into_iter().collect();
-
-    let views = items
+    let data = rows
         .into_iter()
-        .map(|a| AddressView {
-            id: a.id,
-            customer_ref: a.customer_ref,
-            muxed_address: a.muxed_address,
+        .map(|address| AddressView {
+            id: address.id,
+            customer_ref: address.customer_ref,
+            muxed_address: address.muxed_address,
             base_address: base.clone(),
-            memo_id: a.muxed_id,
-            metadata: a.metadata,
-            received_stroops: totals.get(&a.id).copied().unwrap_or(0),
+            memo_id: address.muxed_id,
+            metadata: address.metadata,
+            received_stroops: address.received_stroops,
         })
         .collect();
+    Ok(Json(Envelope::ok(AddressListResponse { data, next_cursor })))
+}
 
-    Ok(Envelope::ok(AddressListResponse {
-        data: views,
-        next_cursor,
-    }))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn customer_ref_accepts_valid_syntax() {
+        let cases = [
+            ("a", true),
+            ("user-123", true),
+            ("user_123", true),
+            ("user.123", true),
+            ("user:123", true),
+            ("A1-b2_c3.d4:e5", true),
+            ("0", true),
+        ];
+        for (input, ok) in cases {
+            let res = validate_customer_ref("customer_ref", Some(input));
+            assert_eq!(res.is_ok(), ok, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn customer_ref_rejects_malformed_syntax() {
+        let cases = [
+            ("", false),
+            (" ", false),
+            (" user", false),
+            ("user ", false),
+            ("us er", false),
+            ("user\t1", false),
+            ("user\n1", false),
+            ("user\u{0}1", false),
+            ("user\u{7f}1", false),
+            ("-user", false),
+            ("user-", false),
+            ("user--1", false),
+            ("user..1", false),
+            ("user__1", false),
+            ("user::1", false),
+            ("user/1", false),
+            ("user\\1", false),
+            ("user 1", false),
+            ("üser", false),
+            ("用户", false),
+            ("user@1", false),
+        ];
+        for (input, ok) in cases {
+            let res = validate_customer_ref("customer_ref", Some(input));
+            assert_eq!(res.is_ok(), ok, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn customer_ref_enforces_boundary_lengths() {
+        let max = "a".repeat(CUSTOMER_REF_MAX);
+        assert!(validate_customer_ref("customer_ref", Some(&max)).is_ok());
+        let too_long = "a".repeat(CUSTOMER_REF_MAX + 1);
+        assert!(validate_customer_ref("customer_ref", Some(&too_long)).is_err());
+    }
+
+    #[test]
+    fn customer_ref_none_is_allowed() {
+        assert!(validate_customer_ref("customer_ref", None).unwrap().is_none());
+    }
 }
