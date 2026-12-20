@@ -182,6 +182,16 @@ fn guarded_routes() -> Vec<GuardedRoute> {
             path: |id| format!("/v1/wallets/{id}/webhooks"),
         },
         GuardedRoute {
+            name: "POST /v1/wallets/:id/addresses/lookup",
+            method: "POST",
+            path: |id| format!("/v1/wallets/{id}/addresses/lookup"),
+        },
+        GuardedRoute {
+            name: "GET /v1/wallets/:id/submissions/:hash",
+            method: "GET",
+            path: |id| format!("/v1/wallets/{id}/submissions/{}", "ab".repeat(32)),
+        },
+        GuardedRoute {
             name: "GET /v1/wallets/:id/webhooks",
             method: "GET",
             path: |id| format!("/v1/wallets/{id}/webhooks"),

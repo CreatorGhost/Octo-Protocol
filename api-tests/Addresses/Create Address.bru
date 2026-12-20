@@ -30,4 +30,9 @@ script:post-response {
 docs {
   Generates a dedicated deposit address (muxed M... plus a G...+memo fallback) instantly,
   off-chain. Both forms credit the same master wallet — there's nothing to sweep.
+
+  Customer references are unique per wallet: the database enforces the constraint, so
+  concurrent allocations of the same customer_ref yield exactly one winner. A duplicate
+  reference returns the established conflict error (HTTP 409) rather than leaking or
+  reassigning another customer's reference data.
 }

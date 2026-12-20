@@ -31,6 +31,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 dotenvy = "0.15"
+url = "2"
 # Only for the `otel` exporter; both are already in the tree via the API crate.
 reqwest = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

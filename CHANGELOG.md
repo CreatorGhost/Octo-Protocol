@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Email: every Resend send carries a per-message `Idempotency-Key` that is reused across retries,
+  so a retry after an ambiguous timeout can no longer deliver the same email twice (#819).
+
 ### Added
 - API: rate-limited `429` responses now carry a `Retry-After` header with the remaining
   window in seconds, so well-behaved clients can back off correctly (#688).
