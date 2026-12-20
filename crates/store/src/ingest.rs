@@ -214,6 +214,29 @@ impl Store {
         Ok(row)
     }
 
+    /// The withdrawal history row for `(wallet_id, stellar_tx_hash)`, if this wallet recorded one.
+    ///
+    /// Scoped to the wallet: a hash that belongs to another wallet's withdrawal is `None`, the
+    /// same as an unknown hash. `stellar_tx_hash` must be the lowercase hex hash the relay stored.
+    /// Served by the unique `(wallet_id, stellar_tx_hash)` index (migration 0021).
+    pub async fn get_withdrawal_by_hash(
+        &self,
+        wallet_id: Uuid,
+        stellar_tx_hash: &str,
+    ) -> Result<Option<Transaction>, StoreError> {
+        let row = sqlx::query_as::<_, Transaction>(
+            r#"
+            SELECT * FROM transactions
+            WHERE wallet_id = $1 AND stellar_tx_hash = $2 AND direction = 'withdrawal'
+            "#,
+        )
+        .bind(wallet_id)
+        .bind(stellar_tx_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     /// Withdrawal history rows still `pending` after `older_than`, oldest first.
     pub async fn list_stale_pending_withdrawals(
         &self,

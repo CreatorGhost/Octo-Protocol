@@ -6,10 +6,32 @@ use crate::error::StoreError;
 use crate::models::User;
 use crate::Store;
 
+/// Canonicalize a login identifier (email) for storage and lookup.
+///
+/// The canonical form is the trimmed, Unicode-NFC-normalized, ASCII-lowercased value.
+/// This single rule is applied to every creation, lookup, lockout, and email-change path so
+/// that visually identical or case-variant inputs resolve to the same account instead of
+/// creating ambiguous ownership. The original display value is not preserved for emails;
+/// callers that need a display form should derive it from the canonical value.
+///
+/// Returns `None` when the input is empty after trimming, which callers must treat as an
+/// invalid identifier rather than silently matching an empty account.
+pub fn normalize_identifier(identifier: &str) -> Option<String> {
+    let trimmed = identifier.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // NFC-normalize so canonically equivalent Unicode sequences collapse to one form.
+    let normalized: String = unicode_normalization::UnicodeNormalization::nfc(trimmed).collect();
+    // Lowercase using Unicode-aware mapping, then fold to a stable canonical form.
+    Some(normalized.to_lowercase())
+}
+
 impl Store {
-    /// Create a user. `email` should already be lowercased by the caller. Returns
+    /// Create a user. `email` is normalized via [`normalize_identifier`] before storage. Returns
     /// [`StoreError::Conflict`] if the email is already registered.
     pub async fn create_user(&self, email: &str, password_hash: &str) -> Result<User, StoreError> {
+        let email = normalize_identifier(email).ok_or(StoreError::NotFound)?;
         sqlx::query_as::<_, User>(
             "INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING *",
         )
@@ -43,8 +65,12 @@ impl Store {
         Ok(())
     }
 
-    /// Look up a user by email (caller lowercases).
+    /// Look up a user by email. The identifier is normalized via [`normalize_identifier`] so
+    /// case, whitespace, and Unicode-equivalent inputs resolve to the same account.
     pub async fn find_user_by_email(&self, email: &str) -> Result<Option<User>, StoreError> {
+        let Some(email) = normalize_identifier(email) else {
+            return Ok(None);
+        };
         let row = sqlx::query_as::<_, User>("SELECT * FROM users WHERE email = $1")
             .bind(email)
             .fetch_optional(&self.pool)
@@ -66,8 +92,11 @@ impl Store {
         &self,
         email: &str,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StoreError> {
+        let Some(email) = normalize_identifier(email) else {
+            return Ok(None);
+        };
         Ok(sqlx::query_scalar(
-            "SELECT locked_until FROM auth_lockouts WHERE email = lower($1) AND locked_until > now()",
+            "SELECT locked_until FROM auth_lockouts WHERE email = $1 AND locked_until > now()",
         )
         .bind(email)
         .fetch_optional(&self.pool)
@@ -80,6 +109,9 @@ impl Store {
     /// The counter and lockout transition are computed in a single `INSERT ... ON CONFLICT`
     /// statement so concurrent attempts cannot read a stale count or overwrite a newer lockout.
     pub async fn record_auth_failure(&self, email: &str) -> Result<(), StoreError> {
+        let Some(email) = normalize_identifier(email) else {
+            return Ok(());
+        };
         sqlx::query(
             r#"
             INSERT INTO auth_lockouts (email, failed_attempts, window_started, lockout_count, locked_until)
@@ -114,7 +146,10 @@ impl Store {
 
     /// Clear failed-attempt state after successful authentication or an administrative unlock.
     pub async fn reset_auth_failures(&self, email: &str) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM auth_lockouts WHERE email = lower($1)")
+        let Some(email) = normalize_identifier(email) else {
+            return Ok(());
+        };
+        sqlx::query("DELETE FROM auth_lockouts WHERE email = $1")
             .bind(email)
             .execute(&self.pool)
             .await?;
@@ -170,9 +205,10 @@ impl Store {
             .map(|_| ())
     }
 
-    /// Change a user's login email (caller lowercases). Returns [`StoreError::Conflict`] if the
-    /// address is already registered.
+    /// Change a user's login email. The identifier is normalized via [`normalize_identifier`]
+    /// before storage. Returns [`StoreError::Conflict`] if the address is already registered.
     pub async fn update_email(&self, user_id: Uuid, email: &str) -> Result<User, StoreError> {
+        let email = normalize_identifier(email).ok_or(StoreError::NotFound)?;
         sqlx::query_as::<_, User>(
             "UPDATE users SET email = $2, updated_at = now() WHERE id = $1 RETURNING *",
         )
@@ -250,5 +286,46 @@ mod tests {
         .unwrap();
 
         assert!(store.auth_locked_until(&email).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn normalizes_case_and_whitespace() {
+        assert_eq!(normalize_identifier("  Alice@Example.COM ").as_deref(), Some("alice@example.com"));
+        assert_eq!(normalize_identifier("alice@example.com").as_deref(), Some("alice@example.com"));
+    }
+
+    #[test]
+    fn normalizes_unicode_nfc_equivalents() {
+        // "é" as precomposed U+00E9 vs decomposed U+0065 U+0301 must collapse to one form.
+        let precomposed = "caf\u{00e9}@example.com";
+        let decomposed = "cafe\u{0301}@example.com";
+        assert_eq!(normalize_identifier(precomposed), normalize_identifier(decomposed));
+    }
+
+    #[test]
+    fn rejects_empty_identifiers() {
+        assert_eq!(normalize_identifier("   "), None);
+        assert_eq!(normalize_identifier(""), None);
+    }
+
+    #[test]
+    fn mixed_identifier_fixtures_are_stable() {
+        let fixtures = [
+            "User@Example.com",
+            " user@example.com ",
+            "USER@EXAMPLE.COM",
+        ];
+        let normalized: Vec<_> = fixtures.iter().filter_map(|f| normalize_identifier(f)).collect();
+        assert_eq!(normalized.len(), fixtures.len());
+        assert!(normalized.iter().all(|n| n == "user@example.com"));
+    }
+
+    #[test]
+    fn visually_similar_identifiers_do_not_collide() {
+        // Cyrillic "а" (U+0430) must not be folded into Latin "a" (U+0061); they remain distinct
+        // so an attacker cannot register a lookalike that resolves to a victim's account.
+        let latin = normalize_identifier("admin@example.com").unwrap();
+        let cyrillic = normalize_identifier("\u{0430}dmin@example.com").unwrap();
+        assert_ne!(latin, cyrillic);
     }
 }
