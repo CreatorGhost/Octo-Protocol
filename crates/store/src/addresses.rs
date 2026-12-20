@@ -12,6 +12,13 @@ impl Store {
     /// The counter bump and the insert happen in one transaction with a row lock, so two
     /// concurrent callers always get distinct, gap-free-enough ids and never collide.
     ///
+    /// Idempotency: when `customer_ref` is `Some`, the `(wallet_id, customer_ref)` pair is the
+    /// allocation key. A repeated request for the same pair returns the existing address
+    /// unchanged (same muxed id, derived address, and metadata) instead of consuming another
+    /// derived id, so lost-response retries are safe. Concurrent retries race on the unique
+    /// `(wallet_id, customer_ref)` constraint; the loser rolls back its counter bump and maps
+    /// to the winner's allocation. Requests without a `customer_ref` are not deduplicated.
+    ///
     /// `customer_ref` is unique per wallet (enforced by the database unique constraint).
     /// Concurrent allocations of the same reference race on that constraint: exactly one
     /// caller wins and the others receive [`StoreError::Conflict`].
@@ -45,6 +52,11 @@ impl Store {
     /// lock, so concurrent batches serialize and never overlap; any failed insert (e.g. a
     /// duplicate `customer_ref`) rolls back the whole batch, counter bump included.
     ///
+    /// Idempotency: entries with a `customer_ref` are keyed by `(wallet_id, customer_ref)`. If
+    /// the pair already exists, the existing address is returned as-is (no new id is consumed
+    /// and the stored derivation/ownership is preserved). If a concurrent request wins the
+    /// race, the unique-constraint conflict is mapped to the existing allocation.
+    ///
     /// `customer_ref` uniqueness is scoped per wallet and enforced by the database unique
     /// constraint rather than a pre-check, so concurrent allocations of the same reference are
     /// race-safe: exactly one caller wins and the rest receive [`StoreError::Conflict`].
@@ -73,9 +85,24 @@ impl Store {
 
         let mut addresses = Vec::with_capacity(new.len());
         for (muxed_id, item) in (first_id..).zip(new) {
+            // Idempotent retry: return the existing allocation for this wallet/reference pair.
+            if let Some(customer_ref) = item.customer_ref {
+                let existing = sqlx::query_as::<_, Address>(
+                    "SELECT * FROM addresses WHERE wallet_id = $1 AND customer_ref = $2",
+                )
+                .bind(wallet_id)
+                .bind(customer_ref)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(address) = existing {
+                    addresses.push(address);
+                    continue;
+                }
+            }
+
             // Derive the muxed address for this id via the caller-provided closure (wallet-core).
             let muxed_address = muxed_address_for(muxed_id).map_err(|_| StoreError::NotFound)?;
-            let address = sqlx::query_as::<_, Address>(
+            let inserted = sqlx::query_as::<_, Address>(
                 r#"
                 INSERT INTO addresses (wallet_id, muxed_id, muxed_address, customer_ref, metadata)
                 VALUES ($1, $2, $3, $4, $5)
@@ -88,9 +115,29 @@ impl Store {
             .bind(item.customer_ref)
             .bind(item.metadata)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(StoreError::from_sqlx_conflict)?;
-            addresses.push(address);
+            .await;
+
+            match inserted {
+                Ok(address) => addresses.push(address),
+                Err(err) => {
+                    // A concurrent request may have created the same wallet/reference pair.
+                    // Roll back our reservation and return the winner's allocation.
+                    if let Some(customer_ref) = item.customer_ref {
+                        if let Some(address) = sqlx::query_as::<_, Address>(
+                            "SELECT * FROM addresses WHERE wallet_id = $1 AND customer_ref = $2",
+                        )
+                        .bind(wallet_id)
+                        .bind(customer_ref)
+                        .fetch_optional(&self.pool)
+                        .await?
+                        {
+                            tx.rollback().await?;
+                            return Ok(vec![address]);
+                        }
+                    }
+                    return Err(StoreError::from_sqlx_conflict(err));
+                }
+            }
         }
 
         tx.commit().await?;

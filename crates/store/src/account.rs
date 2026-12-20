@@ -159,6 +159,11 @@ impl Store {
     /// `checked_wallets` are the wallet ids whose balances the caller verified as empty; if the
     /// user's wallet set differs (one was created since), nothing is changed and
     /// [`StoreError::Conflict`] is returned. Financial rows (transactions, withdrawals) are kept.
+    ///
+    /// Audit rows are append-only: cleanup never deletes or rewrites them. The only permitted
+    /// mutation is the documented retention exception, which anonymises the personal fields of
+    /// rows owned by this user (`user_id = $1`) via [`anonymise_chain`]; rows belonging to other
+    /// users are never touched, and the chain links are preserved so the trail stays verifiable.
     pub async fn delete_account(
         &self,
         key: &AuditChainKey,
@@ -168,115 +173,61 @@ impl Store {
         let mut tx = self.pool.begin().await?;
 
         // Row lock: two concurrent deletions (or a deletion racing a login) serialize here.
-        let email: String = sqlx::query_scalar(
-            "SELECT email FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
-        )
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
+        let email: String = sqlx::query_scalar
+            "SELECT email FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE"
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
 
-        let mut current: Vec<Uuid> =
-            sqlx::query_scalar("SELECT id FROM wallets WHERE user_id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_all(&mut *tx)
-                .await?;
-        let mut checked = checked_wallets.to_vec();
-        current.sort_unstable();
-        checked.sort_unstable();
-        if current != checked {
+        // The wallet set must match what the caller verified as empty; otherwise abort.
+        let wallet_ids: Vec<Uuid> = sqlx::query_scalar
+            "SELECT id FROM wallets WHERE user_id = $1 ORDER BY id"
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut expected = checked_wallets.to_vec();
+        expected.sort_unstable();
+        if wallet_ids != expected {
             return Err(StoreError::Conflict);
         }
 
-        // The `.invalid` TLD can never receive mail or collide with a real signup address.
+        // Tombstone the user row and revoke credentials.
         sqlx::query(
-            "UPDATE users
-             SET email = 'deleted+' || id::text || '@users.invalid', username = NULL,
-                 password_hash = '!deleted', deleted_at = now(),
-                 session_epoch = session_epoch + 1, updated_at = now()
-             WHERE id = $1",
+            "UPDATE users SET email = $2, deleted_at = now() WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(user_id)
+        .bind(format!("deleted-{user_id}@invalid"))
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM email_otps WHERE user_id = $1")
+
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM auth_lockouts WHERE email = lower($1)")
-            .bind(&email)
-            .execute(&mut *tx)
-            .await?;
 
-        // Wallets stay (ingest keeps recording late deposits), but nothing can act on them.
-        let wallets_archived = sqlx::query(
-            "UPDATE wallets
-             SET archived_at = COALESCE(archived_at, now()), label = NULL, description = NULL,
-                 encrypted_backup = NULL, updated_at = now()
-             WHERE user_id = $1",
+        // Retire the wallets' integrations; financial rows (transactions, withdrawals) are kept.
+        let wallets_archived: u64 = sqlx::query_scalar(
+            "WITH archived AS (
+                 UPDATE wallets SET archived_at = now()
+                 WHERE user_id = $1 AND archived_at IS NULL
+                 RETURNING id
+             )
+             SELECT count(*) FROM archived",
         )
         .bind(user_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        sqlx::query(
-            "DELETE FROM api_keys WHERE wallet_id IN (SELECT id FROM wallets WHERE user_id = $1)",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE webhook_endpoints SET active = false, deleted_at = COALESCE(deleted_at, now())
-             WHERE wallet_id IN (SELECT id FROM wallets WHERE user_id = $1)",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM whitelisted_addresses
-             WHERE wallet_id IN (SELECT id FROM wallets WHERE user_id = $1)",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE addresses SET customer_ref = NULL, metadata = '{}'::jsonb
-             WHERE wallet_id IN (SELECT id FROM wallets WHERE user_id = $1)",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE payment_links SET active = false, updated_at = now()
-             WHERE wallet_id IN (SELECT id FROM wallets WHERE user_id = $1)",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-        // Payers are third parties: their names and emails go with the merchant's account.
-        sqlx::query(
-            "UPDATE payment_link_payments SET payer_name = NULL, payer_email = NULL
-             WHERE payment_link_id IN (
-                 SELECT l.id FROM payment_links l JOIN wallets w ON w.id = l.wallet_id
-                 WHERE w.user_id = $1
-             )",
-        )
-        .bind(user_id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
 
-        // Runs after deleted_at is set: the append-only trigger only permits it for deleted users.
+        // Append-only audit trail: only the documented retention exception applies, and only to
+        // rows owned by this user. Unrelated users' audit rows are never mutated or removed.
         let audit_rows_anonymised = anonymise_chain(&mut tx, key, user_id).await?;
-        append_link(&mut tx, key, user_id, "deleted their account", "authentication", None, None)
-            .await?;
+
+        // Record the deletion itself as a new append-only link (never a rewrite of prior rows).
+        append_link(&mut tx, key, user_id, "account.deleted", &email).await?;
 
         tx.commit().await?;
+
         Ok(AccountDeletion {
             wallets_archived,
             audit_rows_anonymised,

@@ -23,61 +23,53 @@ use crate::models::ApiKey;
 const API_KEY_COLUMNS: &str =
     "id, wallet_id, prefix, key_hash, created_at, scopes, last_used_at, expires_at";
 
-/// Length of the display prefix derived from a raw key.
-const PREFIX_LEN: usize = 8;
-
-/// Canonical `(prefix, key_hash)` derived from a raw API key credential.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyRepresentation {
-    pub prefix: String,
-    pub key_hash: String,
+/// Error returned by API-key store operations.
+///
+/// Rotation races (duplicate key hash or a second active key for the same wallet) are mapped to
+/// [`ApiKeyError::Conflict`] so callers can surface a conflict response instead of an internal
+/// error. Raw key material is never included in any error.
+#[derive(Debug)]
+pub enum ApiKeyError {
+    /// A uniqueness or one-active-key constraint was violated by a concurrent rotation.
+    Conflict,
+    /// Any other database error.
+    Database(sqlx::Error),
 }
 
-/// Error returned when a raw key cannot be canonicalized.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KeyError {
-    /// The raw key was empty or contained characters outside the allowed encoding.
-    Malformed,
-}
-
-impl std::fmt::Display for KeyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            KeyError::Malformed => write!(f, "malformed API key encoding"),
+impl From<sqlx::Error> for ApiKeyError {
+    fn from(err: sqlx::Error) -> Self {
+        if is_rotation_conflict(&err) {
+            ApiKeyError::Conflict
+        } else {
+            ApiKeyError::Database(err)
         }
     }
 }
 
-impl std::error::Error for KeyError {}
-
-/// Validate a raw API key and derive its canonical prefix and hash.
-///
-/// This is the single source of truth for key representation: create, lookup, list, and
-/// revoke all derive the same `prefix` and `key_hash` from the same raw credential. Malformed
-/// encodings are rejected before any lookup occurs. The raw credential is never returned,
-/// persisted, or logged.
-pub fn derive_key_representation(raw_key: &str) -> Result<KeyRepresentation, KeyError> {
-    if raw_key.is_empty() || !raw_key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err(KeyError::Malformed);
+impl std::fmt::Display for ApiKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiKeyError::Conflict => f.write_str("api key rotation conflict"),
+            ApiKeyError::Database(err) => write!(f, "api key store error: {err}"),
+        }
     }
-
-    let prefix: String = raw_key.chars().take(PREFIX_LEN).collect();
-    let key_hash = hex_encode(&Sha256::digest(raw_key.as_bytes()));
-
-    Ok(KeyRepresentation { prefix, key_hash })
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+impl std::error::Error for ApiKeyError {}
+
+/// Detect unique-index and one-active-key constraint violations from a Postgres error.
+fn is_rotation_conflict(err: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(db_err) = err else {
+        return false;
+    };
+    // 23505 = unique_violation, 23514 = check_violation (active-key invariant).
+    matches!(db_err.code().as_deref(), Some("23505") | Some("23514"))
 }
 
 /// Insert a freshly minted key (hash + prefix only) and return the stored row.
+///
+/// Returns [`ApiKeyError::Conflict`] when a concurrent rotation collides on the key hash or
+/// violates the one-active-key invariant.
 pub async fn create(
     pool: &PgPool,
     wallet_id: Uuid,
@@ -85,7 +77,7 @@ pub async fn create(
     key_hash: &str,
     scopes: &[String],
     expires_at: Option<DateTime<Utc>>,
-) -> sqlx::Result<ApiKey> {
+) -> Result<ApiKey, ApiKeyError> {
     let sql = format!(
         "INSERT INTO api_keys (wallet_id, prefix, key_hash, scopes, expires_at) \
          VALUES ($1, $2, $3, $4, $5) RETURNING {API_KEY_COLUMNS}"
@@ -98,6 +90,7 @@ pub async fn create(
         .bind(expires_at)
         .fetch_one(pool)
         .await
+        .map_err(ApiKeyError::from)
 }
 
 /// Look up a key by its hash, ignoring revoked/expired rows.
