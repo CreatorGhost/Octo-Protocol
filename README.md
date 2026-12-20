@@ -369,8 +369,11 @@ MIT — see [LICENSE](LICENSE).
 <!-- handsoff-issue-649 -->
 - #649: fix(webhooks): Tolerate a poisoned attempt-outcome mutex in the delivery retry closure
 
-<!-- handsoff-issue-750 -->
-- #750: fix(auth): Reject ambiguous duplicate Authorization headers consistently
+<!-- handsoff-issue-748 -->
+- #748: fix(api): Fix swallowed store failures in the wallet transaction history handler
+
+<!-- handsoff-issue-749 -->
+- #749: fix(auth): Enforce session expiry at the exact expiration boundary
 
 <!-- handsoff-issue-763 -->
 - #763: fix(apikeys): Enforce key expiry and revocation atomically at authorization time
