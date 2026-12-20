@@ -423,7 +423,6 @@ async fn a_queued_retry_is_not_sent_once_the_endpoint_is_deleted() {
     let d = only_delivery(&h).await;
     assert_eq!(d.status, "failed");
 }
-
 /// Every attempt's `(signature header, raw body bytes)` as the sink received them.
 type Attempts = Vec<(Option<String>, Vec<u8>)>;
 

@@ -8,7 +8,8 @@
 //! green). If a URL is found but the DB is unreachable, the test fails loudly with the reason.
 
 use octo_store::{
-    NewDeposit, NewPaymentLink, NewSponsoredTx, NewWallet, NewWithdrawal, Store, StoreError,
+    IdempotencyClaim, NewDeposit, NewPaymentLink, NewSponsoredTx, NewWallet, NewWithdrawal, Store,
+    StoreError,
 };
 use std::sync::Once;
 use uuid::Uuid;
@@ -182,6 +183,110 @@ async fn different_op_index_same_tx_is_distinct() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn idempotency_key_claims_replays_and_rejects_mismatches() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
+
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+    // A concurrent retry before completion must not run the create again.
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::InProgress
+    );
+
+    let response = serde_json::json!({ "id": "link-1" });
+    store
+        .complete_idempotency_key(wallet_id, scope, &key, 201, &response)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Replay { status_code: 201, response: response.clone() }
+    );
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-b").await.unwrap(),
+        IdempotencyClaim::Mismatch
+    );
+
+    // Keys are namespaced per wallet.
+    let other = fresh_wallet(&store).await;
+    assert_eq!(
+        store.claim_idempotency_key(other, scope, &key, "hash-b").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+
+    // An expired key is reclaimed fresh, even with a different body.
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
+        .bind(wallet_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-b").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+
+    // A failed create releases its claim so the key can be retried.
+    store.release_idempotency_key(wallet_id, scope, &key).await.unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-c").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+}
+
+#[tokio::test]
+async fn idempotency_key_purged_after_expiry_is_claimable_again() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
+
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
+        .bind(wallet_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    // The sweeper removes the expired row; a valid retry must claim it rather than fail.
+    store.purge_expired_idempotency_keys().await.unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_windows_end_on_fixed_clock_boundaries() {
+    let Some(store) = store().await else { return };
+    let key = format!("rl-{}", Uuid::new_v4().simple());
+    let window = std::time::Duration::from_secs(60);
+
+    assert_eq!(store.rate_limit_hit(&key, "test", window).await.unwrap(), 1);
+    assert_eq!(store.rate_limit_hit(&key, "test", window).await.unwrap(), 2);
+
+    // Every replica must agree on the window end: a whole multiple of the window length.
+    let aligned: bool = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM expires_at)::bigint % 60) = 0
+         FROM rate_limit_buckets WHERE key = $1 AND class = 'test'",
+    )
+    .bind(&key)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(aligned, "window expiry must sit on a fixed clock boundary");
 }
 
 #[tokio::test]

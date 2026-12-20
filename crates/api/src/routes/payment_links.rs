@@ -8,6 +8,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
+use octo_store::IdempotencyClaim;
 use octo_wallet_core::encode_muxed;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -53,9 +54,137 @@ pub async fn create_payment_link(
     Path(wallet_id): Path<Uuid>,
     headers: HeaderMap,
     body: Bytes,
-) -> ApiResult<(StatusCode, Json<Envelope<PaymentLinkView>>)> {
+) -> ApiResult<Response> {
     authorize_wallet(&headers, &state, wallet_id).await?;
-    let req: CreatePaymentLinkRequest = parse_optional(&body)?;
+    let Some(key) = idempotency_key(&headers)? else {
+        let view = create_link(&state, wallet_id, &body).await?;
+        return Ok(Envelope::created(view).into_response());
+    };
+
+    let store = state.store();
+    let request_hash = canonical_request_hash(&body);
+    let scope = CREATE_LINK_IDEMPOTENCY_SCOPE;
+    match store
+        .claim_idempotency_key(wallet_id, scope, &key, &request_hash)
+        .await?
+    {
+        IdempotencyClaim::Claimed => match create_link(&state, wallet_id, &body).await {
+            Ok(view) => {
+                let response = serde_json::to_value(&view).map_err(crate::error::internal)?;
+                // On failure the claim stays in progress: retries get 409, never a duplicate.
+                if let Err(e) = store
+                    .complete_idempotency_key(wallet_id, scope, &key, 201, &response)
+                    .await
+                {
+                    tracing::warn!(error = ?e, "failed to store idempotent response");
+                }
+                Ok(Envelope::created(view).into_response())
+            }
+            Err(e) => {
+                // Nothing was created, so free the key for a corrected retry.
+                if let Err(release) = store.release_idempotency_key(wallet_id, scope, &key).await {
+                    tracing::warn!(error = ?release, "failed to release idempotency key");
+                }
+                Err(e)
+            }
+        },
+        IdempotencyClaim::Replay {
+            status_code,
+            response,
+        } => {
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::CREATED);
+            let mut resp = (
+                status,
+                Json(Envelope {
+                    status_code,
+                    message: status.canonical_reason().unwrap_or("OK").into(),
+                    data: response,
+                }),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert("idempotent-replayed", HeaderValue::from_static("true"));
+            Ok(resp)
+        }
+        IdempotencyClaim::Mismatch => Err(ApiError::ConflictWith(
+            "Idempotency-Key was already used with a different request body".into(),
+        )),
+        IdempotencyClaim::InProgress => Err(ApiError::ConflictWith(
+            "a request with this Idempotency-Key is still in progress; retry shortly".into(),
+        )),
+    }
+}
+
+/// Fingerprint of a request body: SHA-256 over canonical JSON (sorted keys, no whitespace).
+///
+/// Reordered fields and whitespace hash the same, so they replay; any value difference does not.
+/// Non-JSON bodies fall back to their raw bytes, which canonical JSON can never equal.
+fn canonical_request_hash(body: &[u8]) -> String {
+    let canonical = match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value) => {
+            let mut out = String::new();
+            write_canonical_json(&value, &mut out);
+            out.into_bytes()
+        }
+        Err(_) => body.to_vec(),
+    };
+    hex::encode(Sha256::digest(&canonical))
+}
+
+/// Append `value` to `out` as JSON with object keys sorted, independent of `preserve_order`.
+fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String((*key).clone()).to_string());
+                out.push(':');
+                write_canonical_json(&map[*key], out);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+/// Read an optional `Idempotency-Key`: 1-255 visible ASCII characters, otherwise `400`.
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(raw) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let key = raw.to_str().unwrap_or_default();
+    let valid = (1..=255).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic());
+    if !valid {
+        return Err(ApiError::BadRequest(
+            "Idempotency-Key must be 1-255 visible ASCII characters".into(),
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// Validate the request, allocate the link's address and insert the link.
+async fn create_link(
+    state: &AppState,
+    wallet_id: Uuid,
+    body: &Bytes,
+) -> ApiResult<PaymentLinkView> {
+    let req: CreatePaymentLinkRequest = parse_optional(body)?;
     let name = req
         .name
         .filter(|n| !n.is_empty())
@@ -748,6 +877,57 @@ fn validate_slug(input: &str) -> Result<String, ApiError> {
     }
 
     Ok(normalized)
+}
+
+#[cfg(test)]
+mod tests_issue_453 {
+    use super::*;
+
+    #[test]
+    fn canonical_hash_ignores_key_order_and_whitespace() {
+        let a = canonical_request_hash(br#"{"name":"Coffee","amount":5}"#);
+        let b = canonical_request_hash(b"{ \"amount\" : 5,\n \"name\": \"Coffee\" }");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn canonical_hash_detects_value_and_extra_field_differences() {
+        let base = canonical_request_hash(br#"{"name":"Coffee","amount":5}"#);
+        assert_ne!(base, canonical_request_hash(br#"{"name":"Coffee","amount":6}"#));
+        assert_ne!(base, canonical_request_hash(br#"{"name":"Coffee","amount":5,"x":1}"#));
+        assert_ne!(base, canonical_request_hash(br#"{"name":"coffee","amount":5}"#));
+    }
+
+    #[test]
+    fn canonical_hash_sorts_nested_objects() {
+        let a = canonical_request_hash(br#"{"o":{"b":[{"d":1,"c":2}],"a":true}}"#);
+        let b = canonical_request_hash(br#"{"o":{"a":true,"b":[{"c":2,"d":1}]}}"#);
+        assert_eq!(a, b);
+    }
+
+    fn with_key(value: &[u8]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("idempotency-key", HeaderValue::from_bytes(value).unwrap());
+        h
+    }
+
+    #[test]
+    fn missing_key_is_optional() {
+        assert_eq!(idempotency_key(&HeaderMap::new()).unwrap(), None);
+    }
+
+    #[test]
+    fn valid_key_is_returned() {
+        let key = idempotency_key(&with_key(b"order-42_retry.1")).unwrap();
+        assert_eq!(key.as_deref(), Some("order-42_retry.1"));
+    }
+
+    #[test]
+    fn invalid_keys_are_rejected() {
+        assert!(idempotency_key(&with_key(b"has space")).is_err());
+        assert!(idempotency_key(&with_key(b"")).is_err());
+        assert!(idempotency_key(&with_key("k".repeat(256).as_bytes())).is_err());
+    }
 }
 
 #[cfg(test)]

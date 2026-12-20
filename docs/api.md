@@ -129,7 +129,8 @@ decrypt. Consequently:
    indefinitely.
 3. `POST /v1/wallets/{id}/submit-signed` — body `{ "transaction_xdr": "<base64>" }`.
    The server validates (v1 envelope, at least one signature, source account == this wallet,
-   operation-type allowlist) and relays it **unmodified**. On failure it returns Horizon's
+   operation-type allowlist, limits: `transaction_xdr` ≤ 8 KiB base64 and ≤ 10 operations,
+   checked before decoding — violations return `400`) and relays it **unmodified**. On failure it returns Horizon's
    result codes (`tx_bad_seq`, `op_no_trust`, …) so you can correct and re-sign.
 
 ### Withdrawal estimate

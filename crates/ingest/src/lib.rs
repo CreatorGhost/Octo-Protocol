@@ -757,7 +757,7 @@ impl Supervisor {
         // wallets that never transact again, and polling them every cycle starves the active ones
         // of the shared concurrency budget. Paged by id so memory doesn't scale with wallet count.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(Self::MAX_CONCURRENT_POLLS));
-        let mut tasks = tokio::task::JoinSet::new();
+        let mut tasks = PollTasks::new();
 
         let mut total = 0;
         let mut after_id = None;

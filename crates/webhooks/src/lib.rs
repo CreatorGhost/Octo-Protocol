@@ -156,14 +156,100 @@ impl WebhookSender {
                     .await;
                 continue;
             }
-            if self
-                .deliver_with_retry(&ep, &event.event_type, &body, &body_bytes)
-                .await
-            {
+            let result = self
+                .send(&ep, &event.event_type, &body, SendKind::Event)
+                .await;
+            if result.is_delivered() {
                 delivered += 1;
             }
         }
         delivered
+    }
+
+    /// Send a signed `ping` to one endpoint so its owner can verify their receiver (#456).
+    ///
+    /// Goes through the same SSRF check, signing and delivery log as real events, but makes a
+    /// single attempt and never counts toward auto-disable. Callers enforce ownership.
+    pub async fn send_ping(&self, ep: &octo_store::WebhookEndpoint) -> DeliveryResult {
+        let body = json!({
+            "event": PING_EVENT,
+            "data": { "endpoint_id": ep.id, "sent_at": unix_now() },
+        });
+        self.send(ep, PING_EVENT, &body, SendKind::Ping).await
+    }
+
+    /// Re-send a past delivery's event to its endpoint (#457). Callers enforce ownership.
+    ///
+    /// The original `event` and `data` are reused verbatim; `redelivery_of` and a fresh
+    /// `redelivered_at` are added so the body, and therefore the signature, is new.
+    pub async fn redeliver(
+        &self,
+        ep: &octo_store::WebhookEndpoint,
+        original: &octo_store::WebhookDelivery,
+    ) -> DeliveryResult {
+        let body = json!({
+            "event": original.event_type,
+            "data": original.payload.get("data").cloned().unwrap_or(serde_json::Value::Null),
+            "redelivery_of": original.id,
+            "redelivered_at": unix_now(),
+        });
+        self.send(ep, &original.event_type, &body, SendKind::Event)
+            .await
+    }
+
+    /// SSRF-check, sign and deliver `body` to one endpoint, logging the outcome.
+    async fn send(
+        &self,
+        ep: &octo_store::WebhookEndpoint,
+        event_type: &str,
+        body: &serde_json::Value,
+        kind: SendKind,
+    ) -> DeliveryResult {
+        if !is_safe_url(&ep.url) {
+            tracing::warn!(endpoint_id = %ep.id, url = %redact_url(&ep.url), "skipping webhook to unsafe URL");
+            return self.log_unsent(ep.id, event_type, body).await;
+        }
+        let body_bytes = serde_json::to_vec(body).unwrap_or_default();
+        let result = self
+            .deliver_with_retry(ep, event_type, body, &body_bytes, kind)
+            .await;
+
+        if matches!(kind, SendKind::Event) {
+            let dead = !result.is_delivered();
+            match self
+                .store
+                .record_webhook_endpoint_outcome(ep.id, dead, self.auto_disable_after)
+                .await
+            {
+                Ok(true) => tracing::warn!(
+                    endpoint_id = %ep.id,
+                    threshold = ?self.auto_disable_after,
+                    "webhook endpoint auto-disabled after consecutive dead deliveries"
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(error = ?e, "could not update endpoint delivery streak"),
+            }
+        }
+        result
+    }
+
+    async fn log_unsent(
+        &self,
+        endpoint_id: Uuid,
+        event_type: &str,
+        body: &serde_json::Value,
+    ) -> DeliveryResult {
+        let delivery_id = self
+            .store
+            .log_webhook_delivery(endpoint_id, event_type, body, status::FAILED, 0, None, None)
+            .await
+            .ok();
+        DeliveryResult {
+            delivery_id,
+            status: status::FAILED,
+            attempts: 0,
+            response_code: None,
+        }
     }
 
     /// Deliver to one endpoint via `octo_resilience::execute`, then log the final outcome.
@@ -187,7 +273,7 @@ impl WebhookSender {
             self.delivery_timeout,
             octo_resilience::execute(
                 &circuit,
-                &self.retry_policy,
+                &policy,
                 CallKind::ReadOnly,
                 move || {
                     attempts_ref.fetch_add(1, Ordering::Relaxed);
@@ -220,17 +306,17 @@ impl WebhookSender {
         )
         .await;
 
-        let (status, outcome) = match result {
-            Ok(Ok(outcome)) => ("delivered", outcome),
-            Ok(Err(ResilienceError::Exhausted(outcome))) => ("failed", outcome),
-            Ok(Err(ResilienceError::Circuit)) => ("failed", take_last(&last)),
+        let (final_status, outcome) = match result {
+            Ok(Ok(outcome)) => (status::DELIVERED, outcome),
+            Ok(Err(ResilienceError::Exhausted(outcome))) => (failed_status, outcome),
+            Ok(Err(ResilienceError::Circuit)) => (failed_status, take_last(&last)),
             Ok(Err(ResilienceError::Cancelled)) => {
                 tracing::warn!(
                     endpoint_id = %ep.id,
                     url = %redact_url(&ep.url),
                     "webhook delivery cancelled by caller"
                 );
-                ("failed", take_last(&last))
+                (failed_status, take_last(&last))
             }
             Err(_) => {
                 tracing::warn!(
@@ -489,9 +575,20 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_safe_url, parse_retry_after, redact_url, response_snippet, RESPONSE_SNIPPET_MAX_BYTES,
+        is_safe_url, parse_auto_disable_after, parse_retry_after, redact_url, response_snippet,
+        RESPONSE_SNIPPET_MAX_BYTES,
     };
     use std::time::Duration;
+
+    #[test]
+    fn auto_disable_threshold_parses_only_positive_integers() {
+        assert_eq!(parse_auto_disable_after(Some("5")), Some(5));
+        assert_eq!(parse_auto_disable_after(Some(" 3 ")), Some(3));
+        assert_eq!(parse_auto_disable_after(Some("0")), None);
+        assert_eq!(parse_auto_disable_after(Some("-2")), None);
+        assert_eq!(parse_auto_disable_after(Some("ten")), None);
+        assert_eq!(parse_auto_disable_after(None), None);
+    }
 
     #[test]
     fn retry_after_accepts_delta_seconds_and_clamps_to_the_ceiling() {

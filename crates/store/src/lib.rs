@@ -13,14 +13,16 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod idempotency;
 mod models;
+mod rate_limit;
 
 pub use error::StoreError;
 pub use models::{
-    Address, ApiKey, AuditLog, DenylistedToken, EmailOtp, GasSponsorshipConfig, NewDeposit,
-    NewPaymentLink, NewSponsoredTx, PaymentLink, PaymentLinkPayment, SponsoredTransaction,
-    Transaction, User, Wallet, WebhookDelivery, WebhookDeliveryHealth, WebhookEndpoint,
-    WhitelistedAddress, Withdrawal, WithdrawalAllowlistConfig,
+    Address, ApiKey, AuditLog, DenylistedToken, EmailOtp, GasSponsorshipConfig, IdempotencyClaim,
+    NewDeposit, NewPaymentLink, NewSponsoredTx, PaymentLink, PaymentLinkPayment,
+    SponsoredTransaction, Transaction, User, Wallet, WebhookDelivery, WebhookDeliveryHealth,
+    WebhookEndpoint, WhitelistedAddress, Withdrawal, WithdrawalAllowlistConfig,
 };
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
