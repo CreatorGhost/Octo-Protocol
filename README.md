@@ -336,7 +336,7 @@ On `SIGTERM` (or `SIGINT`) the server:
 
 | Variable | Default | Description |
 |---|---|---|
-| `SHUTDOWN_DRAIN_TIMEOUT_SECS` | `25` | Max seconds to drain before force-exiting |
+| `SHUTDOWN_DRAIN_TIMEOUT_SECS` | `25` | Max seconds for graceful shutdown (drain, then runtime teardown) before force-exiting; stalled background tasks are cut off here |
 
 **Tuning:** keep `SHUTDOWN_DRAIN_TIMEOUT_SECS` a few seconds *below* the orchestrator's hard-kill
 deadline (Kubernetes `terminationGracePeriodSeconds`, default 30; ECS `stopTimeout`, default
@@ -374,3 +374,6 @@ MIT — see [LICENSE](LICENSE).
 
 <!-- handsoff-issue-749 -->
 - #749: fix(auth): Enforce session expiry at the exact expiration boundary
+
+<!-- handsoff-issue-756 -->
+- #756: fix(api): Preserve deterministic keyset pagination for timestamp collisions
