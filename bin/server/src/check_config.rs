@@ -137,6 +137,24 @@ pub async fn run(cfg: Config, summary: Summary) -> Result<()> {
     Ok(())
 }
 
+/// Reject a public base URL that is not absolute http(s), or that embeds credentials or a fragment.
+/// Errors name the variable only, never the value, since the value may hold a secret.
+pub fn validate_public_url(name: &str, raw: &str) -> Result<()> {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        anyhow::bail!("{name} must be an absolute URL, e.g. https://app.example.com");
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("{name} must use http or https");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("{name} must not contain credentials; remove the user:password@ part");
+    }
+    if parsed.fragment().is_some() {
+        anyhow::bail!("{name} must not contain a #fragment; remove everything from # onwards");
+    }
+    Ok(())
+}
+
 /// `scheme://host[:port]/path` with any userinfo masked and the query/fragment dropped.
 fn redact_url(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
@@ -164,8 +182,42 @@ fn redact_url(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_url;
+    use super::{redact_url, validate_public_url};
 
+    #[test]
+    fn public_urls_accept_plain_http_and_https_bases() {
+        assert!(validate_public_url("PUBLIC_APP_URL", "https://app.example.com").is_ok());
+        assert!(validate_public_url("PUBLIC_APP_URL", "http://localhost:3000/").is_ok());
+        assert!(validate_public_url("PUBLIC_API_URL", "https://api.example.com/v1").is_ok());
+    }
+
+    #[test]
+    fn public_urls_reject_credentials_and_fragments() {
+        // Dummy values only: the error text must name the variable and never echo the value.
+        for raw in [
+            "https://user:placeholder@app.example.com",
+            "https://user@app.example.com",
+            "https://:placeholder@app.example.com",
+        ] {
+            let err = validate_public_url("PUBLIC_APP_URL", raw).unwrap_err().to_string();
+            assert!(err.contains("PUBLIC_APP_URL must not contain credentials"), "{err}");
+            assert!(!err.contains("placeholder"), "{err}");
+        }
+        for raw in ["https://app.example.com/#", "https://app.example.com/pay#token"] {
+            let err = validate_public_url("PUBLIC_APP_URL", raw).unwrap_err().to_string();
+            assert!(err.contains("PUBLIC_APP_URL must not contain a #fragment"), "{err}");
+        }
+    }
+
+    #[test]
+    fn public_urls_reject_non_http_schemes_and_relative_values() {
+        let err = validate_public_url("PUBLIC_APP_URL", "ftp://app.example.com").unwrap_err();
+        assert_eq!(err.to_string(), "PUBLIC_APP_URL must use http or https");
+        let err = validate_public_url("PUBLIC_APP_URL", "app.example.com").unwrap_err();
+        assert!(err.to_string().starts_with("PUBLIC_APP_URL must be an absolute URL"));
+    }
+
+    #[test]
     #[test]
     fn urls_lose_credentials_and_query() {
         assert_eq!(

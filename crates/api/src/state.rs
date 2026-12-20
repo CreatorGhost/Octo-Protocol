@@ -264,6 +264,8 @@ impl AppState {
         let webhooks = WebhookSender::new(store.clone());
         let mut audit_key = Zeroizing::new([0u8; AUDIT_CHAIN_KEY_LEN]);
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut audit_key[..]);
+        // Parse TRUSTED_PROXY_CIDRS now so invalid entries are logged at startup, not on first request.
+        crate::rate_limit::trusted_proxies();
         Self {
             inner: Arc::new(Inner {
                 rate_limiter: crate::rate_limit::RateLimiter::default(),
