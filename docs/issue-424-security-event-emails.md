@@ -22,7 +22,7 @@ These emails are best-effort. They must never block or fail the primary request.
   paths must wrap the call in `let _ = ...` so a Resend failure does not abort the primary
   operation.
 - **Templates** — `crates/email/src/templates.rs`. All existing templates HTML-escape
-  untrusted values through `html_escape()` / `escape_html()` before interpolation. New
+  untrusted values through `html_escape()` before interpolation. New
   templates must follow the same pattern without exception.
 - **Existing templates** — `otp_email`, `welcome_email`, `email_changed_email`,
   `withdrawal_success_email`, `withdrawal_failed_email`. The `email_changed_email` template is

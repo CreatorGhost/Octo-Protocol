@@ -65,10 +65,11 @@ pub use models::{
     Address, ApiKey, AuditLog, DenylistedToken, EmailOtp, GasSponsorshipConfig, IdempotencyClaim,
     NewDeposit, NewPaymentLink, NewSponsoredTx, PaymentLink, PaymentLinkPayment, PaymentLinkUpdate,
     Session, SponsoredTransaction, Transaction, TransactionFilter, User, Wallet, WebhookDelivery,
-    WebhookEndpoint, WhitelistedAddress, Withdrawal, WithdrawalAllowlistConfig,
+    WebhookEndpoint, WebhookEndpointHealthSummary, WhitelistedAddress, Withdrawal, WithdrawalAllowlistConfig,
 };
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// How long a stored idempotency key (and its replayable response) lives.
@@ -76,6 +77,101 @@ pub const IDEMPOTENCY_KEY_TTL_SECS: i64 = 24 * 60 * 60;
 
 /// Embedded migrations, applied by [`Store::migrate`].
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// How long [`Store::migrate`] waits for another replica's migration run before giving up.
+pub const MIGRATION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Advisory-lock class for migration coordination (ASCII "OCMG"); the object key is the name.
+const MIGRATION_LOCK_CLASS: i32 = 0x4F43_4D47;
+const MIGRATION_LOCK_NAME: &str = "octo-migrations";
+const MIGRATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Apply migrations while holding a cluster-wide session lock, so only one replica runs them.
+///
+/// Followers poll the lock instead of blocking on it, so a stuck leader yields an actionable
+/// error after `wait` rather than hanging the follower's startup forever.
+async fn migrate_locked(conn: &mut sqlx::PgConnection, wait: Duration) -> Result<(), StoreError> {
+    let started = Instant::now();
+    loop {
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, hashtext($2))")
+            .bind(MIGRATION_LOCK_CLASS)
+            .bind(MIGRATION_LOCK_NAME)
+            .fetch_one(&mut *conn)
+            .await?;
+        if acquired {
+            break;
+        }
+        if started.elapsed() >= wait {
+            return Err(StoreError::MigrationLockTimeout(wait));
+        }
+        tokio::time::sleep(MIGRATION_POLL_INTERVAL).await;
+    }
+    // Our lock is held, so sqlx's own (blocking) lock inside `run` is uncontended.
+    let result = MIGRATOR.run(&mut *conn).await;
+    // Ignored on failure: the caller closes the connection, which also releases the lock.
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1, hashtext($2))")
+        .bind(MIGRATION_LOCK_CLASS)
+        .bind(MIGRATION_LOCK_NAME)
+        .execute(&mut *conn)
+        .await;
+    result?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod migration_lock_tests {
+    use super::*;
+
+    /// A pool from `DATABASE_URL` (or `.env`); `None` skips, as in the integration tests.
+    async fn pool() -> Option<PgPool> {
+        let _ = dotenvy::dotenv();
+        let url = std::env::var("DATABASE_URL").ok()?;
+        Some(PgPoolOptions::new().max_connections(2).connect(&url).await.expect("connect"))
+    }
+
+    async fn lock_held_by_other(pool: &PgPool) -> sqlx::PgConnection {
+        let mut holder = pool.acquire().await.expect("acquire").detach();
+        sqlx::query("SELECT pg_advisory_lock($1, hashtext($2))")
+            .bind(MIGRATION_LOCK_CLASS)
+            .bind(MIGRATION_LOCK_NAME)
+            .execute(&mut holder)
+            .await
+            .expect("hold lock");
+        holder
+    }
+
+    #[tokio::test]
+    async fn follower_fails_with_timeout_while_another_process_migrates() {
+        let Some(pool) = pool().await else { return };
+        let mut holder = lock_held_by_other(&pool).await;
+
+        let mut follower = pool.acquire().await.expect("acquire").detach();
+        let err = migrate_locked(&mut follower, Duration::from_millis(200))
+            .await
+            .expect_err("follower must not migrate while the lock is held");
+        assert!(matches!(err, StoreError::MigrationLockTimeout(_)), "got {err:?}");
+
+        // Once the leader finishes, the same follower proceeds normally.
+        sqlx::query("SELECT pg_advisory_unlock($1, hashtext($2))")
+            .bind(MIGRATION_LOCK_CLASS)
+            .bind(MIGRATION_LOCK_NAME)
+            .execute(&mut holder)
+            .await
+            .expect("release");
+        migrate_locked(&mut follower, Duration::from_millis(200))
+            .await
+            .expect("migrate after leader releases");
+    }
+
+    #[tokio::test]
+    async fn zero_wait_still_migrates_when_lock_is_free() {
+        let Some(pool) = pool().await else { return };
+        let mut conn = pool.acquire().await.expect("acquire").detach();
+        migrate_locked(&mut conn, Duration::ZERO)
+            .await
+            .expect("free lock must be acquired without waiting");
+    }
+}
 
 /// A handle to the database (cloneable; wraps a connection pool).
 #[derive(Clone)]
@@ -216,7 +312,8 @@ impl Store {
         Self { pool }
     }
 
-    /// Apply all pending migrations.
+    /// Apply all pending migrations, failing with [`StoreError::MigrationLockTimeout`] if another
+    /// replica is still migrating after [`MIGRATION_WAIT_TIMEOUT`].
     ///
     /// Runs on a connection detached from the pool with `statement_timeout` disabled, so a slow
     /// index build is not killed by the request-path timeout and the override never leaks back.
@@ -225,10 +322,9 @@ impl Store {
         sqlx::query("SET statement_timeout = 0")
             .execute(&mut conn)
             .await?;
-        let result = MIGRATOR.run(&mut conn).await;
+        let result = migrate_locked(&mut conn, MIGRATION_WAIT_TIMEOUT).await;
         let _ = sqlx::Connection::close(conn).await;
-        result?;
-        Ok(())
+        result
     }
 
     /// Borrow the underlying pool.

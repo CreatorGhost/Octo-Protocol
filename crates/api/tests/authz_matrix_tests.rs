@@ -209,6 +209,16 @@ fn guarded_routes() -> Vec<GuardedRoute> {
             },
         },
         GuardedRoute {
+            name: "GET /v1/wallets/:id/webhooks/:endpoint_id/health",
+            method: "GET",
+            path: |id| {
+                format!(
+                    "/v1/wallets/{id}/webhooks/{}/health",
+                    uuid::Uuid::new_v4()
+                )
+            },
+        },
+        GuardedRoute {
             name: "GET /v1/wallets/:id/gas-tank",
             method: "GET",
             path: |id| format!("/v1/wallets/{id}/gas-tank"),

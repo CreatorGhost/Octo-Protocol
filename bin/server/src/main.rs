@@ -47,18 +47,34 @@ fn main() -> Result<()> {
         Command::from_env(&telemetry_cfg)
     })?;
 
+    let drain = command.drain_timeout();
     let runtime = runtime()?;
     // Entered only for setup: the span exporter spawns its task onto this runtime.
     let telemetry = {
         let _entered = runtime.enter();
         telemetry::init(telemetry_cfg)?
     };
-    runtime.block_on(async {
+    run_bounded(runtime, drain, async {
         let result = command.run().await;
         telemetry.shutdown().await;
         result
     })
 }
+
+/// Drive `work` to completion, then tear the runtime down within `drain`.
+/// Dropping the runtime would wait on any worker stuck in a task that never yields.
+fn run_bounded<F: std::future::Future>(
+    runtime: tokio::runtime::Runtime,
+    drain: Duration,
+    work: F,
+) -> F::Output {
+    let output = runtime.block_on(work);
+    runtime.shutdown_timeout(drain);
+    output
+}
+
+/// `SHUTDOWN_DRAIN_TIMEOUT_SECS` default, in seconds.
+const DEFAULT_SHUTDOWN_DRAIN_SECS: u64 = 25;
 
 /// What this invocation does, decided (and its config read) before the runtime exists.
 enum Command {
@@ -93,6 +109,14 @@ impl Command {
                 }
                 Ok(Command::Serve(cfg))
             }
+        }
+    }
+
+    /// Bound on shutdown teardown: the configured drain for `serve`, a fixed default otherwise.
+    fn drain_timeout(&self) -> Duration {
+        match self {
+            Command::Serve(cfg) => cfg.shutdown_drain_timeout,
+            _ => Duration::from_secs(DEFAULT_SHUTDOWN_DRAIN_SECS),
         }
     }
 
@@ -563,9 +587,10 @@ struct Config {
     /// `INGEST_LOCK_RETRY_SECS`, default 5: how often a standby retries the ingest leader lock,
     /// which bounds failover time once the leader's session ends.
     ingest_lock_retry: Duration,
-    /// Upper bound on the graceful-shutdown drain (in-flight HTTP requests + the current ingest
-    /// tick) before the process force-exits. `SHUTDOWN_DRAIN_TIMEOUT_SECS`, default 25 — keep it
-    /// below the orchestrator's kill deadline (Kubernetes `terminationGracePeriodSeconds`: 30).
+    /// Upper bound on graceful shutdown (in-flight HTTP requests, the current ingest tick, and
+    /// runtime teardown for stalled workers) before the process force-exits.
+    /// `SHUTDOWN_DRAIN_TIMEOUT_SECS`, default 25 — keep it below the orchestrator's kill deadline
+    /// (Kubernetes `terminationGracePeriodSeconds`: 30).
     shutdown_drain_timeout: Duration,
     /// `RUN_MIGRATIONS`, default true. Set false when the server connects as a runtime role that
     /// lacks DDL rights and migrations are applied separately by the migrator role.
@@ -673,13 +698,16 @@ impl Config {
         .map_err(anyhow::Error::msg)?;
         let friendbot_url = std::env::var("FRIENDBOT_URL").ok();
 
-        let public_app_url = std::env::var("PUBLIC_APP_URL")
-            .unwrap_or_else(|_| "http://localhost:3000".to_string())
-            .trim_end_matches('/')
-            .to_string();
+        let public_app_url_raw = std::env::var("PUBLIC_APP_URL")
+            .unwrap_or_else(|_| "http://localhost:3000".to_string());
+        check_config::validate_public_url("PUBLIC_APP_URL", &public_app_url_raw)?;
+        let public_app_url = public_app_url_raw.trim_end_matches('/').to_string();
         let public_api_url = std::env::var("PUBLIC_API_URL")
             .ok()
             .filter(|url| !url.trim().is_empty());
+        if let Some(url) = &public_api_url {
+            check_config::validate_public_url("PUBLIC_API_URL", url)?;
+        }
 
         let resend_api_key =
             std::env::var("RESEND_API_KEY").context("RESEND_API_KEY is required")?;
@@ -718,7 +746,8 @@ impl Config {
             Err(_) => Supervisor::DEFAULT_LOCK_RETRY,
         };
 
-        let shutdown_drain_secs = Self::parse_env_or("SHUTDOWN_DRAIN_TIMEOUT_SECS", 25_u64)?;
+        let shutdown_drain_secs =
+            Self::parse_env_or("SHUTDOWN_DRAIN_TIMEOUT_SECS", DEFAULT_SHUTDOWN_DRAIN_SECS)?;
         if shutdown_drain_secs < 1 {
             anyhow::bail!("SHUTDOWN_DRAIN_TIMEOUT_SECS must be >= 1 (got {shutdown_drain_secs})");
         }
@@ -751,3 +780,90 @@ impl Config {
             email_from_address,
             master_key,
             master_key_next,
+            jwt_secret,
+            audit_chain_key,
+            bind_addr,
+            ingest_interval_secs,
+            ingest_page_limit,
+            ingest_lock_retry,
+            shutdown_drain_timeout,
+            run_migrations,
+            metrics,
+            resilience,
+            argon2,
+        })
+    }
+}
+
+/// `METRICS_BIND_ADDR` / `METRICS_TOKEN`: a separate metrics listener, token-guarded off loopback.
+#[derive(Clone)]
+struct MetricsConfig {
+    bind_addr: std::net::SocketAddr,
+    token: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for MetricsConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MetricsConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl MetricsConfig {
+    /// `None` when `METRICS_BIND_ADDR` is unset; a non-loopback bind must carry a 32+ byte token.
+    fn from_env() -> Result<Option<MetricsConfig>> {
+        let Ok(raw) = std::env::var("METRICS_BIND_ADDR") else {
+            return Ok(None);
+        };
+        let bind_addr: std::net::SocketAddr = raw
+            .trim()
+            .parse()
+            .with_context(|| format!("METRICS_BIND_ADDR must be ip:port (got {raw:?})"))?;
+        let token = match std::env::var("METRICS_TOKEN") {
+            Ok(t) if !t.is_empty() => Some(Zeroizing::new(t)),
+            _ => None,
+        };
+        match &token {
+            Some(t) if t.len() < 32 => anyhow::bail!("METRICS_TOKEN must be at least 32 bytes"),
+            None if !bind_addr.ip().is_loopback() => {
+                anyhow::bail!("METRICS_TOKEN is required when METRICS_BIND_ADDR is not loopback")
+            }
+            _ => {}
+        }
+        Ok(Some(MetricsConfig { bind_addr, token }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_worker_cannot_hold_teardown_past_drain_deadline() {
+        let runtime = runtime().expect("runtime");
+        let started = std::time::Instant::now();
+        run_bounded(runtime, Duration::from_millis(200), async {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _ = tx.send(());
+                // Pins a worker thread without yielding, like a stalled background task.
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            rx.await.expect("worker started");
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "teardown waited on a stalled worker: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_bounded_returns_the_work_output() {
+        let runtime = runtime().expect("runtime");
+        assert_eq!(run_bounded(runtime, Duration::from_secs(1), async { 7_u8 }), 7);
+    }
+}

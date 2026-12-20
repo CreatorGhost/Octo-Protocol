@@ -38,8 +38,9 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::time::sleep;
+use std::time::Duration;
+// tokio's Instant follows the paused test clock, so cool-down tests stay deterministic.
+use tokio::time::{sleep, Instant};
 use tracing::warn;
 
 // ---------------------------------------------------------------------------
@@ -122,14 +123,17 @@ impl RetryPolicy {
         // Simple pseudo-jitter: use the attempt index as a cheap entropy source.
         // In production this is fine — the goal is just to spread bursts out, not
         // to be cryptographically random.
-        let jitter_range = capped * self.jitter_factor;
+        // A NaN or infinite jitter factor would otherwise collapse the delay to zero.
+        let jitter_factor = if self.jitter_factor.is_finite() { self.jitter_factor } else { 0.0 };
+        let jitter_range = capped * jitter_factor;
         let jitter = if attempt % 2 == 0 {
             jitter_range * 0.5
         } else {
             jitter_range * -0.5
         };
         // Jitter must not push past the documented upper bound either.
-        let ms = (capped + jitter).clamp(0.0, max) as u64;
+        // Compare in integers: `max` as f64 can round above `max_delay_ms` past 2^53.
+        let ms = ((capped + jitter).clamp(0.0, max) as u64).min(self.max_delay_ms);
         Duration::from_millis(ms)
     }
 }
@@ -174,6 +178,9 @@ struct CbInner {
 /// [`CircuitError::Open`] immediately — no network request is made. After `reset_timeout` the
 /// breaker becomes **HalfOpen** and allows one probe call through; success → Closed, failure →
 /// Open again.
+///
+/// Results reported while **Open** are stale (calls admitted before the trip) and are ignored, so
+/// they cannot close the circuit early or extend the cool-down.
 #[derive(Clone, Debug)]
 pub struct CircuitBreaker {
     inner: Arc<Mutex<CbInner>>,
@@ -220,17 +227,24 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a successful call. Resets the failure counter and closes the circuit.
+    /// Record a successful call. Resets the failure counter and closes a half-open circuit.
+    /// Ignored while open: a call admitted before the trip must not bypass the cool-down.
     pub fn on_success(&self) {
         let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.state, CbState::Open { .. }) {
+            return;
+        }
         inner.consecutive_failures = 0;
         inner.state = CbState::Closed;
     }
 
     /// Record a failed call. Increments the consecutive failure counter and potentially opens the
-    /// circuit.
+    /// circuit. Ignored while open, so a late failure cannot extend the cool-down.
     pub fn on_failure(&self) {
         let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.state, CbState::Open { .. }) {
+            return;
+        }
         inner.consecutive_failures += 1;
         if inner.consecutive_failures >= self.failure_threshold {
             inner.state = CbState::Open {
@@ -248,6 +262,18 @@ impl CircuitBreaker {
     pub fn is_open(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         matches!(inner.state, CbState::Open { .. })
+    }
+
+    /// Side-effect-free check: `true` while calls are refused. Unlike [`Self::check`], never
+    /// claims the probe slot.
+    fn is_rejecting(&self) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let since = match inner.state {
+            CbState::Closed => return false,
+            CbState::Open { opened_at } => opened_at,
+            CbState::HalfOpen { probe_started } => probe_started,
+        };
+        since.elapsed() < self.reset_timeout
     }
 
     /// Returns `true` when the circuit is closed (normal operation).
@@ -353,12 +379,12 @@ where
                     return Err(ResilienceError::Exhausted(e));
                 }
                 circuit.on_failure();
-                // Re-check: if this failure just opened the circuit, stop retrying.
-                if circuit.check().is_err() {
-                    return Err(ResilienceError::Circuit);
-                }
                 last_err = Some(e);
                 if attempt + 1 < max_attempts {
+                    // If this failure just opened the circuit, stop retrying.
+                    if circuit.is_rejecting() {
+                        return Err(ResilienceError::Circuit);
+                    }
                     let delay = policy.delay_for(attempt);
                     sleep(delay).await;
                 }
@@ -680,6 +706,33 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_jitter_does_not_zero_the_delay() {
+        for jitter_factor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = RetryPolicy {
+                base_delay_ms: 100,
+                max_delay_ms: 10_000,
+                jitter_factor,
+                ..Default::default()
+            };
+            assert_eq!(p.delay_for(0), Duration::from_millis(100), "jitter {jitter_factor}");
+        }
+    }
+
+    #[test]
+    fn delay_never_exceeds_max_above_f64_precision() {
+        // 2^53 + 3 is not representable as f64 and rounds up to 2^53 + 4.
+        let max_delay_ms = (1u64 << 53) + 3;
+        let p = RetryPolicy {
+            base_delay_ms: max_delay_ms,
+            max_delay_ms,
+            multiplier: 1.0,
+            jitter_factor: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(p.delay_for(0), Duration::from_millis(max_delay_ms));
+    }
+
+    #[test]
     fn zero_jitter_matches_exponential_delay() {
         let p = RetryPolicy {
             base_delay_ms: 100,
@@ -863,6 +916,64 @@ mod tests {
         }
         cb.on_success();
         assert!(cb.is_closed());
+    }
+
+    // --- Late (stale) outcomes must not corrupt breaker state ---------------
+
+    #[test]
+    fn late_success_does_not_close_open_circuit() {
+        let cb = CircuitBreaker::new(1, Duration::from_secs(60));
+        cb.on_failure();
+        assert!(cb.is_open());
+        // A call admitted before the trip completes successfully after it.
+        cb.on_success();
+        assert!(cb.is_open(), "only the cool-down may close an open circuit");
+        assert_eq!(cb.check(), Err(CircuitError::Open));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_failure_does_not_extend_cooldown() {
+        let cb = CircuitBreaker::new(1, Duration::from_secs(5));
+        cb.on_failure();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        // A stale failure arrives mid-cool-down.
+        cb.on_failure();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert_eq!(cb.check(), Ok(()), "cool-down runs from the original trip");
+    }
+
+    #[test]
+    fn success_while_closed_resets_failure_count() {
+        let cb = CircuitBreaker::new(2, Duration::from_secs(60));
+        cb.on_failure();
+        cb.on_success();
+        cb.on_failure();
+        assert!(cb.is_closed(), "failures before a success must not accumulate");
+    }
+
+    #[tokio::test]
+    async fn failure_that_opens_circuit_stops_retries_with_circuit_error() {
+        let call_count = Arc::new(AtomicU32::new(0));
+        let cb = CircuitBreaker::new(1, Duration::from_secs(60));
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..Default::default()
+        };
+
+        let cc = call_count.clone();
+        let result: Result<(), _> = execute(&cb, &policy, CallKind::ReadOnly, || {
+            let cc = cc.clone();
+            async move {
+                cc.fetch_add(1, Ordering::SeqCst);
+                Err("fail")
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(ResilienceError::Circuit)));
+        assert_eq!(call_count.load(Ordering::SeqCst), 1, "no retry once open");
     }
 
     // --- execute: ReadOnly retries ------------------------------------------
@@ -1220,5 +1331,27 @@ mod tests {
         // This probe succeeds
         cb.on_success();
         assert!(cb.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_success_while_open_does_not_bypass_cooldown_or_probe_limit() {
+        let cb = CircuitBreaker::new(2, Duration::from_secs(5));
+
+        cb.on_failure();
+        cb.on_failure();
+        assert!(cb.is_open());
+
+        // A call admitted before the trip reports success late; it must not close the circuit.
+        cb.on_success();
+        assert!(cb.is_open(), "stale success must not close an open circuit");
+        assert_eq!(cb.check(), Err(CircuitError::Open), "cool-down still in force");
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert_eq!(cb.check(), Ok(()), "single probe claimed after cool-down");
+        assert_eq!(
+            cb.check(),
+            Err(CircuitError::Open),
+            "concurrent caller is refused while the probe is in flight"
+        );
     }
 }

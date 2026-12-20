@@ -72,7 +72,10 @@ impl ResendTransport {
     }
 
     /// One POST to Resend, classifying the response as success, transient or permanent.
-    async fn post_once(&self, email: &Email) -> Result<(), EmailError> {
+    ///
+    /// `idempotency_key` is shared by every attempt of one `deliver` call, so a retry after an
+    /// ambiguous failure (e.g. a timeout after Resend accepted the message) can't send a duplicate.
+    async fn post_once(&self, email: &Email, idempotency_key: &str) -> Result<(), EmailError> {
         let body = serde_json::json!({
             "from": self.from_address,
             "to": email.to,
@@ -85,9 +88,11 @@ impl ResendTransport {
             .http
             .post(&self.endpoint)
             .bearer_auth(&self.api_key)
+            .header("Idempotency-Key", idempotency_key)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(transport_error)?;
 
         let status = resp.status();
         if status.is_success() {
@@ -100,6 +105,21 @@ impl ResendTransport {
         } else {
             Err(EmailError::Rejected(detail))
         }
+    }
+}
+
+/// A fresh 128-bit random key (hex) identifying one message across its retries.
+fn new_idempotency_key() -> String {
+    use rand::Rng;
+    format!("{:032x}", rand::rngs::OsRng.gen::<u128>())
+}
+
+/// Map a reqwest failure to a typed error, dropping the URL so request details stay out of logs.
+fn transport_error(err: reqwest::Error) -> EmailError {
+    if err.is_timeout() {
+        EmailError::Timeout
+    } else {
+        EmailError::Request(err.without_url())
     }
 }
 
@@ -123,8 +143,10 @@ fn build_http_client() -> reqwest::Client {
 impl EmailTransport for ResendTransport {
     fn deliver<'a>(&'a self, email: &'a Email) -> DeliverFuture<'a> {
         Box::pin(async move {
+            // Generated once per message, outside the retry loop, so every attempt reuses it.
+            let idempotency_key = new_idempotency_key();
             let attempts = execute(&self.circuit, &self.policy, CallKind::ReadOnly, || {
-                self.post_once(email)
+                self.post_once(email, &idempotency_key)
             });
             match tokio::time::timeout(SEND_DEADLINE, attempts).await {
                 Ok(Ok(())) => Ok(()),
@@ -192,27 +214,40 @@ pub type SharedTransport = Arc<dyn EmailTransport>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Serve `statuses` in order, one per connection, counting the requests received.
-    async fn mock_resend(statuses: Vec<u16>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Raw request heads seen by the mock, one per connection.
+    type Requests = Arc<Mutex<Vec<String>>>;
+
+    /// Serve `statuses` in order, one per connection (500 afterwards), counting and recording requests.
+    async fn mock_resend(statuses: Vec<u16>) -> (String, Arc<AtomicUsize>, Requests) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/emails", listener.local_addr().unwrap());
-        let hits = std::sync::Arc::new(AtomicUsize::new(0));
-        let counter = hits.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests: Requests = Arc::default();
+        let (counter, seen) = (hits.clone(), requests.clone());
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let n = counter.fetch_add(1, Ordering::SeqCst);
                 let status = statuses.get(n).copied().unwrap_or(500);
                 let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
+                let read = sock.read(&mut buf).await.unwrap_or(0);
+                seen.lock().unwrap().push(String::from_utf8_lossy(&buf[..read]).into_owned());
                 let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
                 let _ = sock.write_all(resp.as_bytes()).await;
             }
         });
-        (url, hits)
+        (url, hits, requests)
+    }
+
+    /// The `Idempotency-Key` header value in a recorded request head, if present.
+    fn idempotency_key(head: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("idempotency-key").then(|| value.trim().to_string())
+        })
     }
 
     fn msg() -> Email {
@@ -238,12 +273,87 @@ mod tests {
 
     #[tokio::test]
     async fn send_retries_transient_failures_until_success() {
-        let (url, hits) = mock_resend(vec![503, 429, 200]).await;
+        let (url, hits, requests) = mock_resend(vec![503, 429, 200]).await;
         fast_sender(url).deliver(&msg()).await.unwrap();
-        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        // Every retry must reuse one key, or the provider can't dedupe an ambiguous attempt.
+        let keys: Vec<_> = requests.lock().unwrap().iter().map(|h| idempotency_key(h)).collect();
+        assert!(keys[0].is_some(), "first attempt must carry an Idempotency-Key");
+        assert!(keys.iter().all(|k| k == &keys[0]), "retries must reuse one key: {keys:?}");
     }
 
     #[tokio::test]
-    async fn send_never_retries_a_4xx_
+    async fn send_never_retries_a_4xx_response() {
+        let (url, hits, _) = mock_resend(vec![422, 200]).await;
+        let err = fast_sender(url).deliver(&msg()).await.unwrap_err();
+        assert!(matches!(err, EmailError::Rejected(_)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
 
-/* … truncated 900 chars — edit only what you need near the top … */
+    #[tokio::test]
+    async fn send_stops_at_max_attempts_on_persistent_outage() {
+        let (url, hits, _) = mock_resend(vec![503, 503, 503, 200]).await;
+        let sender = fast_sender(url);
+        let err = sender.deliver(&msg()).await.unwrap_err();
+        assert!(matches!(err, EmailError::Unavailable(_)), "got {err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), sender.policy.max_attempts as usize);
+    }
+
+    #[tokio::test]
+    async fn each_message_gets_its_own_idempotency_key() {
+        let (url, _, requests) = mock_resend(vec![200, 200]).await;
+        let sender = fast_sender(url);
+        sender.deliver(&msg()).await.unwrap();
+        sender.deliver(&msg()).await.unwrap();
+        let keys: Vec<_> = requests.lock().unwrap().iter().filter_map(|h| idempotency_key(h)).collect();
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+    }
+
+    /// Accept connections and never respond, so every attempt runs into the client timeout.
+    async fn mock_hanging_resend() -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/emails", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn timeout_surfaces_as_typed_error_without_request_details() {
+        let mut transport = fast_sender(mock_hanging_resend().await);
+        transport.api_key = "re_secret_test_key".into();
+        transport.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+
+        let err = transport.deliver(&msg()).await.unwrap_err();
+
+        assert!(matches!(err, EmailError::Timeout), "got {err:?}");
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("re_secret_test_key"), "API key leaked: {rendered}");
+        assert!(!rendered.contains("127.0.0.1"), "endpoint leaked: {rendered}");
+    }
+
+    #[tokio::test]
+    async fn non_timeout_transport_failure_drops_the_url() {
+        // Nothing listens on port 1, so the connect fails immediately and is not a timeout.
+        let mut transport = fast_sender("http://127.0.0.1:1/emails".into());
+        transport.policy.max_attempts = 1;
+
+        let err = transport.deliver(&msg()).await.unwrap_err();
+
+        assert!(matches!(err, EmailError::Request(_)), "got {err:?}");
+        assert!(!format!("{err:?}").contains("127.0.0.1"), "endpoint leaked: {err:?}");
+    }
+}

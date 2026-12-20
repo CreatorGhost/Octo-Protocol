@@ -13,6 +13,13 @@ pub enum StoreError {
     #[error("migration error")]
     Migration(#[from] sqlx::migrate::MigrateError),
 
+    /// Another process is applying migrations and did not finish within the wait budget.
+    #[error(
+        "migrations are held by another process; gave up after {0:?}. Wait for the migrating \
+         process (`octo-server --migrate-only`) to finish, then retry"
+    )]
+    MigrationLockTimeout(std::time::Duration),
+
     /// A uniqueness constraint was violated (e.g. duplicate on-chain tx, or idempotency key).
     /// Callers use this to make inserts idempotent without leaking DB internals.
     #[error("conflict: record already exists")]
