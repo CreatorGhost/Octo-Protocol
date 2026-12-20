@@ -43,7 +43,8 @@ pub struct SubmitSignedResponse {
 }
 
 /// Map common Stellar result codes to human-readable explanations.
-fn explain_code(code: &str) -> String {
+/// Map a Horizon result code to a public message. Unknown codes get a fixed message, never an echo.
+pub(crate) fn explain_code(code: &str) -> String {
     match code {
         "op_underfunded" => "Insufficient balance to cover this amount.".into(),
         "op_low_reserve" => {
@@ -65,7 +66,7 @@ fn explain_code(code: &str) -> String {
                 .into()
         }
         "tx_insufficient_fee" => "The network fee was too low; rebuild with a higher fee.".into(),
-        other => format!("Transaction failed ({other})."),
+        _ => "The network rejected this transaction.".into(),
     }
 }
 
@@ -140,6 +141,12 @@ pub async fn relay_signed_transaction(
     let (status, hash, detail) = match submit {
         Ok(r) if r.successful => ("confirmed", Some(r.hash), None),
         Ok(r) => {
+            // Raw Horizon codes stay in server logs; clients only receive the mapped message.
+            tracing::info!(
+                tx_code = ?r.transaction_code,
+                op_codes = ?r.operation_codes,
+                "submit rejected by network"
+            );
             let reason = r
                 .operation_codes
                 .iter()
@@ -517,6 +524,19 @@ mod tests {
     #[test]
     fn withdrawal_otp_ttl_is_ten_minutes() {
         assert_eq!(WITHDRAW_OTP_TTL_MINUTES, 10);
+    }
+
+    #[test]
+    fn rate_limit_allows_reasonable_retry_count() {
+        assert!(WITHDRAW_CONFIRM_RATE_LIMIT_THRESHOLD > 2);
+    }
+
+    #[test]
+    fn explain_code_never_echoes_unknown_codes() {
+        let raw = "AAAAAgAAAAB0eGRyLXNlY3JldA==";
+        let msg = explain_code(raw);
+        assert!(!msg.contains(raw), "raw input echoed: {msg}");
+        assert_eq!(msg, explain_code("tx_totally_unknown"));
     }
 
     #[test]

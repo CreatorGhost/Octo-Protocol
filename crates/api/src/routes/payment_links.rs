@@ -452,6 +452,23 @@ pub struct PublicPaymentLinkView {
     pub asset_code: String,
 }
 
+impl PublicPaymentLinkView {
+    /// Map only the documented public fields; wallet, owner and address ids never leave here.
+    fn new(link: octo_store::PaymentLink, status: &'static str, deposit_address: Option<String>) -> Self {
+        PublicPaymentLinkView {
+            name: link.name,
+            description: link.description,
+            image_url: link.image_url,
+            redirect_url: link.redirect_url,
+            amount_usdc_stroops: link.amount_usdc_stroops,
+            status,
+            expires_at: link.expires_at,
+            deposit_address,
+            asset_code: USDC_ASSET_CODE.into(),
+        }
+    }
+}
+
 /// Rate-limit an unauthenticated pay-page request by client IP.
 ///
 /// These endpoints have no credential to throttle on, so IP is the only available key. Intent
@@ -494,20 +511,17 @@ pub async fn get_public_payment_link(
     if !link.active {
         return Err(ApiError::NotFound);
     }
-    let address = state
-        .store()
-        .get_address(link.address_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    Ok(Envelope::ok(PublicPaymentLinkView {
-        name: link.name,
-        description: link.description,
-        image_url: link.image_url,
-        redirect_url: link.redirect_url,
-        amount_usdc_stroops: link.amount_usdc_stroops,
-        deposit_address: address.muxed_address,
-        asset_code: USDC_ASSET_CODE.into(),
-    }))
+    let deposit_address = if status == "active" {
+        let address = state
+            .store()
+            .get_address(link.address_id)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        Some(address.muxed_address)
+    } else {
+        None
+    };
+    Ok(Envelope::ok(PublicPaymentLinkView::new(link, status, deposit_address)))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -798,12 +812,13 @@ pub async fn submit_payment(
     let (status, hash, detail) = match submit {
         Ok(r) if r.successful => ("confirmed", Some(r.hash), None),
         Ok(r) => {
+            // Public callers get the mapped message, never the raw Horizon code.
             let reason = r
                 .operation_codes
                 .iter()
                 .find(|c| c.as_str() != "op_success")
-                .cloned()
-                .or(r.transaction_code.clone());
+                .map(|c| crate::routes::submit::explain_code(c))
+                .or_else(|| r.transaction_code.as_deref().map(crate::routes::submit::explain_code));
             ("failed", Some(r.hash), reason)
         }
         Err(ApiError::BadRequest(msg)) => ("failed", None, Some(msg)),
@@ -1253,5 +1268,65 @@ mod tests_redirect_hardening {
         assert_eq!(validate_redirect_url("HTTPS://Example.COM").unwrap(), "https://example.com/");
         assert_eq!(validate_redirect_url("https://example.com/a?b=1").unwrap(), "https://example.com/a?b=1");
         assert_eq!(validate_redirect_url("").unwrap(), "");
+    }
+
+    fn sample_link() -> octo_store::PaymentLink {
+        let now = Utc::now();
+        octo_store::PaymentLink {
+            id: Uuid::new_v4(),
+            wallet_id: Uuid::new_v4(),
+            address_id: Uuid::new_v4(),
+            slug: "coffee-shop".into(),
+            name: "Coffee".into(),
+            description: Some("A latte".into()),
+            image_url: None,
+            redirect_url: None,
+            amount_usdc_stroops: Some(10_000_000),
+            active: true,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+            cancelled_at: None,
+        }
+    }
+
+    #[test]
+    fn public_view_exposes_exactly_the_documented_fields() {
+        let link = sample_link();
+        let value = serde_json::to_value(PublicPaymentLinkView::new(
+            link,
+            "active",
+            Some("GDEPOSIT".into()),
+        ))
+        .unwrap();
+        let mut keys: Vec<&str> = value.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "amount_usdc_stroops",
+                "asset_code",
+                "deposit_address",
+                "description",
+                "expires_at",
+                "image_url",
+                "name",
+                "redirect_url",
+                "status",
+            ]
+        );
+    }
+
+    #[test]
+    fn public_view_never_serializes_owner_or_store_fields() {
+        let link = sample_link();
+        let wallet = link.wallet_id.to_string();
+        let address = link.address_id.to_string();
+        let json = serde_json::to_string(&PublicPaymentLinkView::new(link, "active", None)).unwrap();
+        assert!(!json.contains(&wallet), "wallet id leaked: {json}");
+        assert!(!json.contains(&address), "address id leaked: {json}");
+        for forbidden in ["wallet_id", "address_id", "idempotency", "created_at", "updated_at"] {
+            assert!(!json.contains(forbidden), "{forbidden} leaked: {json}");
+        }
     }
 }

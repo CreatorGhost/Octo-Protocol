@@ -335,12 +335,9 @@ impl Ingestor {
 
         // Exact match confirms; anything else is a mismatch the merchant/payer must be told
         // about — never silently absorbed as if it were correct, and never confirmed either.
-        if tx.amount_stroops != payment.amount_usdc_stroops {
-            let status = if tx.amount_stroops < payment.amount_usdc_stroops {
-                "underpaid"
-            } else {
-                "overpaid"
-            };
+        if let Some(status) =
+            payment_mismatch_status(payment.amount_usdc_stroops, tx.amount_stroops)
+        {
             tracing::warn!(
                 payment_id = %payment.id,
                 expected = payment.amount_usdc_stroops,
@@ -459,11 +456,78 @@ impl Ingestor {
 
     /// Extract a numeric memo id from the joined transaction (`memo_type == "id"`).
     fn memo_id(&self, rec: &PaymentRecord) -> Option<i64> {
-        let tx = rec.transaction.as_ref()?;
-        if tx.memo_type.as_deref() != Some("id") {
-            return None;
-        }
-        tx.memo.as_deref()?.parse::<i64>().ok()
+        memo_id_of_tx(rec.transaction.as_ref()?)
+    }
+}
+
+/// A numeric memo id from a transaction (`memo_type == "id"`), if it fits in `i64`.
+fn memo_id_of_tx(tx: &horizon::TransactionRecord) -> Option<i64> {
+    if tx.memo_type.as_deref() != Some("id") {
+        return None;
+    }
+    tx.memo.as_deref()?.parse::<i64>().ok()
+}
+
+/// A validated credit to our account, ready to record as a deposit.
+struct Credit {
+    amount: String,
+    asset_type: Option<String>,
+    asset_code: Option<String>,
+    asset_issuer: Option<String>,
+    source_account: Option<String>,
+    destination_account: Option<String>,
+    /// Muxed id or memo id used to find the customer address; `None` quarantines the deposit.
+    customer_id: Option<i64>,
+    memo_id: Option<i64>,
+}
+
+/// Horizon operation type for claiming a claimable balance (issue #448).
+const CLAIM_KIND: &str = "claim_claimable_balance";
+
+/// A claimable balance id as Horizon renders it: hex, 72 chars for the v0 id type.
+fn is_balance_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Invariant (issue #449): an operation from a failed transaction never credits a balance.
+///
+/// This is the single check `Ingestor::process` relies on — not Horizon's default of hiding
+/// failed transactions — and it fails closed: `transaction_successful` deserializes to `false`
+/// when Horizon omits it.
+fn is_from_successful_tx(rec: &PaymentRecord) -> bool {
+    rec.transaction_successful
+}
+
+/// Classify a payment-link deposit against the intended amount; `None` is an exact match.
+///
+/// A plain comparison of stroops, so there is no rounding or arithmetic to overflow.
+fn payment_mismatch_status(expected: i64, received: i64) -> Option<&'static str> {
+    match received.cmp(&expected) {
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Less => Some("underpaid"),
+        std::cmp::Ordering::Greater => Some("overpaid"),
+    }
+}
+
+/// Operation types that deliver funds to their destination account.
+fn is_credit_kind(kind: &str) -> bool {
+    kind == "payment" || kind == "create_account" || is_path_payment(kind)
+}
+
+/// Path payments (issue #447): both variants deliver the destination asset to `to`.
+fn is_path_payment(kind: &str) -> bool {
+    kind == "path_payment_strict_send" || kind == "path_payment_strict_receive"
+}
+
+/// The amount a record credits to its destination.
+///
+/// For path payments Horizon's `amount`/`asset_*` describe what the destination received;
+/// `source_amount`/`source_asset_*` are what the sender spent and are deliberately never read.
+/// `create_account` carries its credit in `starting_balance`.
+fn credited_amount(rec: &PaymentRecord) -> Option<&str> {
+    match rec.kind.as_str() {
+        "create_account" => rec.starting_balance.as_deref(),
+        _ => rec.amount.as_deref(),
     }
 }
 
@@ -843,6 +907,21 @@ mod tests {
     use horizon::{PaymentRecord, TransactionRecord};
 
     const BASE: &str = "GDRXE2BQUC3AZNPVFSCEZ76NJ3WWL25FYFK6RGZGIEKWE4SOOHSUJUJ6";
+
+    #[test]
+    fn payment_mismatch_status_classifies_exact_under_and_over() {
+        assert_eq!(payment_mismatch_status(10_000_000, 10_000_000), None);
+        assert_eq!(payment_mismatch_status(10_000_000, 9_999_999), Some("underpaid"));
+        assert_eq!(payment_mismatch_status(10_000_000, 10_000_001), Some("overpaid"));
+    }
+
+    #[test]
+    fn payment_mismatch_status_handles_zero_and_extreme_amounts() {
+        assert_eq!(payment_mismatch_status(10_000_000, 0), Some("underpaid"));
+        assert_eq!(payment_mismatch_status(0, 0), None);
+        assert_eq!(payment_mismatch_status(i64::MIN, i64::MAX), Some("overpaid"));
+        assert_eq!(payment_mismatch_status(i64::MAX, i64::MIN), Some("underpaid"));
+    }
 
     // The attribution logic is pure; mirror it as free functions so these unit tests need no DB.
     // The DB-backed process()/poll_once() path is covered by the integration test.
