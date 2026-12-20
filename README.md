@@ -369,6 +369,15 @@ MIT — see [LICENSE](LICENSE).
 <!-- handsoff-issue-649 -->
 - #649: fix(webhooks): Tolerate a poisoned attempt-outcome mutex in the delivery retry closure
 
+<!-- handsoff-issue-750 -->
+- #750: fix(auth): Reject ambiguous duplicate Authorization headers consistently
+
+<!-- handsoff-issue-765 -->
+- #765: fix(auth): Revoke relevant sessions when a password reset succeeds
+
+<!-- handsoff-issue-776 -->
+- #776: fix(audit): Prevent audit-chain key rotation from accepting mixed-key links
+
 <!-- handsoff-issue-748 -->
 - #748: fix(api): Fix swallowed store failures in the wallet transaction history handler
 
