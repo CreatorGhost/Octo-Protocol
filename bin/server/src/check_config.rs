@@ -142,12 +142,18 @@ fn redact_url(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return "[not a URL]".to_string();
     };
-    let rest = rest.split(|c| c == '?' || c == '#').next().unwrap_or("");
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let (creds, host) = match authority.rsplit_once('@') {
+    let valid_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+    if !valid_scheme {
+        return "[not a URL]".to_string();
+    }
+    // Mask up to the *last* '@': an unescaped '/', '?' or '#' in a password must not end it early.
+    let (creds, rest) = match rest.rsplit_once('@') {
         Some((_, host)) => ("***@", host),
-        None => ("", authority),
+        None => ("", rest),
     };
+    let rest = rest.split(|c| c == '?' || c == '#').next().unwrap_or("");
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let path = if path.is_empty() {
         String::new()
     } else {
@@ -172,5 +178,18 @@ mod tests {
         );
         assert_eq!(redact_url("http://localhost:3000"), "http://localhost:3000");
         assert_eq!(redact_url("not a url"), "[not a URL]");
+    }
+
+    #[test]
+    fn secrets_with_url_delimiters_are_not_printed() {
+        // An unescaped '/', '?' or '#' in the password must not end the userinfo early.
+        assert_eq!(
+            redact_url("postgres://octo:pa/ss@db:5432/octo"),
+            "postgres://***@db:5432/octo"
+        );
+        assert_eq!(redact_url("postgres://octo:pa?ss#x@db/octo"), "postgres://***@db/octo");
+        // A value that is not a URL must not echo its leading text.
+        assert_eq!(redact_url("hunter2 postgres://db/octo"), "[not a URL]");
+        assert_eq!(redact_url("://db/octo"), "[not a URL]");
     }
 }

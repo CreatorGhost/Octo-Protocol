@@ -370,6 +370,12 @@ impl Store {
                 None => {
                     report.status = broken(Some(head.seq), "head MAC mismatch");
                 }
+                // Committed legacy rows after the chain began were not chained (in-flight ones are
+                // invisible to this snapshot).
+                Some(_) if report.unchained_rows > 0 => {
+                    report.status = broken(None, "unchained rows present after the chain started")
+                }
+                Some(_) => {}
             },
             None => {
                 if report.rows_verified == 0 && report.unchained_rows > 0 {
