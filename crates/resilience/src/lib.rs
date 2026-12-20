@@ -123,14 +123,17 @@ impl RetryPolicy {
         // Simple pseudo-jitter: use the attempt index as a cheap entropy source.
         // In production this is fine — the goal is just to spread bursts out, not
         // to be cryptographically random.
-        let jitter_range = capped * self.jitter_factor;
+        // A NaN or infinite jitter factor would otherwise collapse the delay to zero.
+        let jitter_factor = if self.jitter_factor.is_finite() { self.jitter_factor } else { 0.0 };
+        let jitter_range = capped * jitter_factor;
         let jitter = if attempt % 2 == 0 {
             jitter_range * 0.5
         } else {
             jitter_range * -0.5
         };
         // Jitter must not push past the documented upper bound either.
-        let ms = (capped + jitter).clamp(0.0, max) as u64;
+        // Compare in integers: `max` as f64 can round above `max_delay_ms` past 2^53.
+        let ms = ((capped + jitter).clamp(0.0, max) as u64).min(self.max_delay_ms);
         Duration::from_millis(ms)
     }
 }
@@ -225,7 +228,7 @@ impl CircuitBreaker {
     }
 
     /// Record a successful call. Resets the failure counter and closes a half-open circuit.
-    /// Ignored while open: such a result is stale, and only the cool-down may close the circuit.
+    /// Ignored while open: a call admitted before the trip must not bypass the cool-down.
     pub fn on_success(&self) {
         let mut inner = self.inner.lock().unwrap();
         if matches!(inner.state, CbState::Open { .. }) {
@@ -700,6 +703,33 @@ mod tests {
                 p.max_delay_ms
             );
         }
+    }
+
+    #[test]
+    fn non_finite_jitter_does_not_zero_the_delay() {
+        for jitter_factor in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let p = RetryPolicy {
+                base_delay_ms: 100,
+                max_delay_ms: 10_000,
+                jitter_factor,
+                ..Default::default()
+            };
+            assert_eq!(p.delay_for(0), Duration::from_millis(100), "jitter {jitter_factor}");
+        }
+    }
+
+    #[test]
+    fn delay_never_exceeds_max_above_f64_precision() {
+        // 2^53 + 3 is not representable as f64 and rounds up to 2^53 + 4.
+        let max_delay_ms = (1u64 << 53) + 3;
+        let p = RetryPolicy {
+            base_delay_ms: max_delay_ms,
+            max_delay_ms,
+            multiplier: 1.0,
+            jitter_factor: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(p.delay_for(0), Duration::from_millis(max_delay_ms));
     }
 
     #[test]
@@ -1301,5 +1331,27 @@ mod tests {
         // This probe succeeds
         cb.on_success();
         assert!(cb.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_success_while_open_does_not_bypass_cooldown_or_probe_limit() {
+        let cb = CircuitBreaker::new(2, Duration::from_secs(5));
+
+        cb.on_failure();
+        cb.on_failure();
+        assert!(cb.is_open());
+
+        // A call admitted before the trip reports success late; it must not close the circuit.
+        cb.on_success();
+        assert!(cb.is_open(), "stale success must not close an open circuit");
+        assert_eq!(cb.check(), Err(CircuitError::Open), "cool-down still in force");
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert_eq!(cb.check(), Ok(()), "single probe claimed after cool-down");
+        assert_eq!(
+            cb.check(),
+            Err(CircuitError::Open),
+            "concurrent caller is refused while the probe is in flight"
+        );
     }
 }

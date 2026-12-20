@@ -91,7 +91,8 @@ impl ResendTransport {
             .header("Idempotency-Key", idempotency_key)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(transport_error)?;
 
         let status = resp.status();
         if status.is_success() {
@@ -111,6 +112,15 @@ impl ResendTransport {
 fn new_idempotency_key() -> String {
     use rand::Rng;
     format!("{:032x}", rand::rngs::OsRng.gen::<u128>())
+}
+
+/// Map a reqwest failure to a typed error, dropping the URL so request details stay out of logs.
+fn transport_error(err: reqwest::Error) -> EmailError {
+    if err.is_timeout() {
+        EmailError::Timeout
+    } else {
+        EmailError::Request(err.without_url())
+    }
 }
 
 /// Build the Resend HTTP client, always carrying [`REQUEST_TIMEOUT`].
@@ -298,5 +308,52 @@ mod tests {
         let keys: Vec<_> = requests.lock().unwrap().iter().filter_map(|h| idempotency_key(h)).collect();
         assert_eq!(keys.len(), 2);
         assert_ne!(keys[0], keys[1]);
+    }
+
+    /// Accept connections and never respond, so every attempt runs into the client timeout.
+    async fn mock_hanging_resend() -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/emails", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn timeout_surfaces_as_typed_error_without_request_details() {
+        let mut transport = fast_sender(mock_hanging_resend().await);
+        transport.api_key = "re_secret_test_key".into();
+        transport.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+
+        let err = transport.deliver(&msg()).await.unwrap_err();
+
+        assert!(matches!(err, EmailError::Timeout), "got {err:?}");
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("re_secret_test_key"), "API key leaked: {rendered}");
+        assert!(!rendered.contains("127.0.0.1"), "endpoint leaked: {rendered}");
+    }
+
+    #[tokio::test]
+    async fn non_timeout_transport_failure_drops_the_url() {
+        // Nothing listens on port 1, so the connect fails immediately and is not a timeout.
+        let mut transport = fast_sender("http://127.0.0.1:1/emails".into());
+        transport.policy.max_attempts = 1;
+
+        let err = transport.deliver(&msg()).await.unwrap_err();
+
+        assert!(matches!(err, EmailError::Request(_)), "got {err:?}");
+        assert!(!format!("{err:?}").contains("127.0.0.1"), "endpoint leaked: {err:?}");
     }
 }

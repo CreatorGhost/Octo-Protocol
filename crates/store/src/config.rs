@@ -22,6 +22,9 @@ pub struct StoreConfig {
 /// Upper bound on `DB_MAX_CONNECTIONS`; Postgres' own default `max_connections` is 100.
 const MAX_POOL_SIZE: u32 = 1_000;
 
+/// Largest whole-second statement timeout Postgres accepts (`i32::MAX` ms, rounded down).
+const MAX_STATEMENT_TIMEOUT_SECS: u64 = 2_147_483;
+
 /// An env var held a value outside its accepted range.
 #[derive(Debug, thiserror::Error)]
 #[error("{var} must be {expected} (got {value:?})")]
@@ -69,8 +72,8 @@ impl StoreConfig {
             statement_timeout: secs_env(
                 "DB_STATEMENT_TIMEOUT_SECS",
                 d.statement_timeout,
-                "a whole number of seconds (0 disables)",
-                |_| true,
+                "a whole number of seconds between 0 and 2147483 (0 disables)",
+                |s| *s <= MAX_STATEMENT_TIMEOUT_SECS,
             )?,
         })
     }
@@ -84,6 +87,39 @@ fn secs_env(
     valid: impl Fn(&u64) -> bool,
 ) -> Result<Duration, StoreConfigError> {
     parse_env(var, default.as_secs(), expected, valid).map(Duration::from_secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Each test uses its own variable name so parallel tests never race on the environment.
+    fn statement_timeout(var: &'static str, raw: &str) -> Result<Duration, StoreConfigError> {
+        std::env::set_var(var, raw);
+        secs_env(var, Duration::ZERO, "x", |s| *s <= MAX_STATEMENT_TIMEOUT_SECS)
+    }
+
+    #[test]
+    fn statement_timeout_accepts_zero_and_postgres_max() {
+        assert_eq!(statement_timeout("OCTO_TEST_STMT_ZERO", "0").unwrap(), Duration::ZERO);
+        let max = statement_timeout("OCTO_TEST_STMT_MAX", "2147483");
+        assert_eq!(max.unwrap(), Duration::from_secs(2_147_483));
+    }
+
+    #[test]
+    fn statement_timeout_rejects_value_postgres_cannot_store() {
+        let err = statement_timeout("OCTO_TEST_STMT_OVER", "2147484").unwrap_err();
+        assert_eq!(err.var, "OCTO_TEST_STMT_OVER");
+        assert_eq!(err.value, "2147484");
+    }
+
+    #[test]
+    fn unset_falls_back_to_default_and_garbage_is_rejected() {
+        std::env::remove_var("OCTO_TEST_UNSET");
+        let d = Duration::from_secs(7);
+        assert_eq!(secs_env("OCTO_TEST_UNSET", d, "x", |s| *s >= 1).unwrap(), d);
+        assert!(statement_timeout("OCTO_TEST_GARBAGE", "soon").is_err());
+    }
 }
 
 /// Read `var`, returning `default` when unset and an error when unparsable or out of range.

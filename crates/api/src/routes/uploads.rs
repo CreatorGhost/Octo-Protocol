@@ -6,13 +6,14 @@
 //! server-side and only the resulting URL is ever sent back to Octo.
 
 use crate::auth::authenticate;
-use crate::error::{ApiError, ApiResult, Envelope};
+use crate::error::{internal, ApiError, ApiResult, Envelope};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::Json;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Folder every payment-link image lands in, so uploads can't scatter across the account.
 const UPLOAD_FOLDER: &str = "octo/payment-links";
@@ -33,6 +34,15 @@ pub fn cloudinary_signature(params: &[(&str, String)], api_secret: &str) -> Stri
         .collect::<Vec<_>>()
         .join("&");
     hex::encode(Sha256::digest(format!("{joined}{api_secret}").as_bytes()))
+}
+
+/// Unix seconds to sign; fails closed on a pre-epoch clock instead of signing a bogus `0`.
+fn signing_timestamp(now: SystemTime) -> ApiResult<i64> {
+    let secs = now.duration_since(UNIX_EPOCH).map_err(internal)?.as_secs();
+    i64::try_from(secs)
+        .ok()
+        .filter(|&t| t > 0)
+        .ok_or_else(|| internal("signing timestamp out of range"))
 }
 
 #[derive(Debug, Serialize)]
@@ -61,7 +71,7 @@ pub async fn upload_signature(
         )
     })?;
 
-    let timestamp = crate::auth::now_secs();
+    let timestamp = signing_timestamp(SystemTime::now())?;
 
     // Client must send exactly these params; any extra or altered one fails Cloudinary's check.
     let params = permitted_upload_params(timestamp);
@@ -78,7 +88,8 @@ pub async fn upload_signature(
 
 #[cfg(test)]
 mod tests {
-    use super::{cloudinary_signature, permitted_upload_params, UPLOAD_FOLDER};
+    use super::{cloudinary_signature, permitted_upload_params, signing_timestamp, UPLOAD_FOLDER};
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn canonical() -> Vec<(&'static str, String)> {
         permitted_upload_params(1_700_000_000)
@@ -130,5 +141,27 @@ mod tests {
         let other_time = permitted_upload_params(1_700_000_001);
         assert_ne!(cloudinary_signature(&other_folder, "test-secret"), base);
         assert_ne!(cloudinary_signature(&other_time, "test-secret"), base);
+    }
+
+    #[test]
+    fn signing_timestamp_accepts_a_current_clock() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        assert_eq!(signing_timestamp(now).unwrap(), 1_700_000_000);
+    }
+
+    #[test]
+    fn signing_timestamp_accepts_smallest_positive_second() {
+        assert_eq!(signing_timestamp(UNIX_EPOCH + Duration::from_secs(1)).unwrap(), 1);
+    }
+
+    #[test]
+    fn signing_timestamp_rejects_epoch_zero() {
+        assert!(signing_timestamp(UNIX_EPOCH).is_err());
+    }
+
+    #[test]
+    fn signing_timestamp_rejects_clock_before_epoch() {
+        let before = UNIX_EPOCH - Duration::from_secs(1);
+        assert!(signing_timestamp(before).is_err());
     }
 }
