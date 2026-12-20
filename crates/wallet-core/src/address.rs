@@ -204,7 +204,11 @@ mod tests {
 
     #[test]
     fn rejects_account_with_corrupted_character_and_matching_prefix_and_length() {
-        let replacement = if BASE.as_bytes()[20] == b'X' { 'Y' } else { 'X' };
+        let replacement = if BASE.as_bytes()[20] == b'X' {
+            'Y'
+        } else {
+            'X'
+        };
         let corrupted = format!("{}{}{}", &BASE[..20], replacement, &BASE[21..]);
 
         assert_eq!(corrupted.len(), BASE.len());
@@ -228,7 +232,11 @@ mod tests {
     #[test]
     fn to_base_account_rejects_a_muxed_address_with_a_corrupted_character() {
         let muxed = encode_muxed(BASE, 42).unwrap();
-        let replacement = if muxed.as_bytes()[20] == b'X' { 'Y' } else { 'X' };
+        let replacement = if muxed.as_bytes()[20] == b'X' {
+            'Y'
+        } else {
+            'X'
+        };
         let corrupted = format!("{}{}{}", &muxed[..20], replacement, &muxed[21..]);
 
         assert!(matches!(

@@ -6,15 +6,10 @@
 
 mod common;
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use octo_api::{build_router, AppState};
+use octo_api::AppState;
 use octo_store::Store;
 use octo_wallet_core::StellarNetwork;
 use std::sync::Once;
-use tokio::sync::Mutex;
-use std::sync::Arc;
-use tower::ServiceExt;
 
 static LOAD_ENV: Once = Once::new();
 
@@ -44,7 +39,9 @@ async fn test_state() -> Option<AppState> {
 /// This is the happy path on Anvil: mock ERC-20 token, sweep transaction mines successfully.
 #[tokio::test]
 async fn sweep_confirmed_deposit_to_treasury() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Anvil integration test (#219):
     // 1. Create a deposit address
     // 2. Fund it with a mock ERC-20 token
@@ -59,7 +56,9 @@ async fn sweep_confirmed_deposit_to_treasury() {
 /// This is the idempotency guarantee: no double-sends, no stranded funds.
 #[tokio::test]
 async fn crash_recovery_between_gas_and_sweep() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Anvil test with simulated crash:
     // 1. Fund deposit address with ERC-20
     // 2. Start sweep: gas-funding tx is submitted and mined
@@ -74,7 +73,9 @@ async fn crash_recovery_between_gas_and_sweep() {
 /// The threshold is configurable per chain.
 #[tokio::test]
 async fn economic_gating_dust_not_swept() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. A deposit of $2 at an estimated gas cost of $4 is not swept
     // 2. The deposit accumulates in the deposit address
@@ -85,7 +86,9 @@ async fn economic_gating_dust_not_swept() {
 /// Test idempotency: running the sweeper twice concurrently over the same deposit yields one sweep.
 #[tokio::test]
 async fn sweep_idempotency_concurrent_runs() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. Launch two concurrent sweep runs
     // 2. Both target the same confirmed deposit
@@ -99,7 +102,9 @@ async fn sweep_idempotency_concurrent_runs() {
 /// Sweeping an unconfirmed deposit that then reorgs means paying gas to move money that never existed.
 #[tokio::test]
 async fn unconfirmed_deposits_never_swept() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. A pending (unconfirmed) deposit is present
     // 2. The sweep worker explicitly checks confirmation status
@@ -110,7 +115,9 @@ async fn unconfirmed_deposits_never_swept() {
 /// Test failure path: sweep transaction reverts, funds remain safely at deposit address.
 #[tokio::test]
 async fn failure_path_sweep_reverts_funds_safe() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Anvil test:
     // 1. Fund deposit address
     // 2. Trigger a revert scenario (e.g., treasury contract rejection)
@@ -122,7 +129,9 @@ async fn failure_path_sweep_reverts_funds_safe() {
 /// Test gas-funding transfers to deposit addresses are properly recorded.
 #[tokio::test]
 async fn gas_funding_tx_recorded() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. Gas-funding tx hash is recorded in the sweep row
     // 2. It's used for idempotency and reconciliation
@@ -132,7 +141,9 @@ async fn gas_funding_tx_recorded() {
 /// Test sweep transaction recording and state transitions.
 #[tokio::test]
 async fn sweep_tx_recorded_state_transitions() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test the sweep row state machine:
     // pending -> gas_funded -> submitted -> confirmed (or failed)
 }
@@ -140,7 +151,9 @@ async fn sweep_tx_recorded_state_transitions() {
 /// Test that unswept balance per chain is tracked and alerted on.
 #[tokio::test]
 async fn metrics_unswept_balance_per_chain() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. Metrics track total unswept balance per chain
     // 2. Alerts trigger if unswept balance exceeds a threshold
@@ -149,14 +162,18 @@ async fn metrics_unswept_balance_per_chain() {
 /// Test that sweeps blocked by economic gate are tracked.
 #[tokio::test]
 async fn metrics_sweeps_blocked_by_gate() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that sweeps rejected by the economic gate are counted and alerted.
 }
 
 /// Test that sweeps stuck in non-terminal state are detected and alerted.
 #[tokio::test]
 async fn metrics_stuck_non_terminal_sweeps() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. A sweep stuck in `gas_funded` or `submitted` for too long is detected
     // 2. An alert is issued to investigate
@@ -165,7 +182,9 @@ async fn metrics_stuck_non_terminal_sweeps() {
 /// Test that the sweeper reuses nonce management from #226 (not a second allocator).
 #[tokio::test]
 async fn sweeper_reuses_nonce_management() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. Sweep submission calls allocate_nonce() from #226
     // 2. No parallel nonce allocator is built
@@ -176,7 +195,9 @@ async fn sweeper_reuses_nonce_management() {
 /// This is the largest departure from Octo's non-custodial posture (AD-4).
 #[tokio::test]
 async fn sweeper_holds_spending_keys() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. The sweeper has access to the derived keys for deposit addresses
     // 2. Keys are sealed with octo-crypto and only opened inside the signing boundary
@@ -186,7 +207,9 @@ async fn sweeper_holds_spending_keys() {
 /// Test batch sweeping: multiple deposits below the gate accumulate and sweep together.
 #[tokio::test]
 async fn batch_sweeping_accumulates_dust() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. Deposits A ($1), B ($1), C ($1), each with gas cost $2, are not swept individually
     // 2. They accumulate in their deposit addresses
@@ -197,7 +220,9 @@ async fn batch_sweeping_accumulates_dust() {
 /// Test crash recovery reconciliation on startup.
 #[tokio::test]
 async fn startup_reconciliation_crash_recovery() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that on startup:
     // 1. The sweeper reconciles every non-terminal sweep against on-chain state
     // 2. A gas-funded sweep with no on-chain sweep tx is retried
@@ -208,7 +233,9 @@ async fn startup_reconciliation_crash_recovery() {
 /// Test threshold is configurable per chain.
 #[tokio::test]
 async fn gate_threshold_configurable_per_chain() {
-    let Some(_state) = test_state().await else { return };
+    let Some(_state) = test_state().await else {
+        return;
+    };
     // Test that:
     // 1. The gas-to-value threshold can be set differently for Mainnet vs Base vs other chains
     // 2. A $10 L1 deposit with $8 gas is not swept, but same deposit on Base ($0.50 gas) is swept

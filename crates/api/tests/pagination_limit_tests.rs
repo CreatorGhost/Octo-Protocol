@@ -2,8 +2,8 @@
 
 mod common;
 
-use axum::http::{Request, StatusCode};
 use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use octo_api::{build_router, AppState};
 use octo_store::Store;
 use octo_wallet_core::StellarNetwork;
@@ -52,6 +52,7 @@ fn get_auth(uri: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
+#[allow(dead_code)]
 fn post_auth(uri: &str, token: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
@@ -102,24 +103,26 @@ async fn validated_limit_rejects_zero_and_negative() {
     // Test wallets list with limit=0
     let resp = app
         .clone()
-        .oneshot(get_auth(
-            &format!("/v1/wallets?limit=0"),
-            &token,
-        ))
+        .oneshot(get_auth("/v1/wallets?limit=0", &token))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "limit=0 should be rejected");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "limit=0 should be rejected"
+    );
 
     // Test wallets list with negative limit
     let resp = app
         .clone()
-        .oneshot(get_auth(
-            &format!("/v1/wallets?limit=-1"),
-            &token,
-        ))
+        .oneshot(get_auth("/v1/wallets?limit=-1", &token))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "negative limit should be rejected");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "negative limit should be rejected"
+    );
 
     // Test addresses list with limit=0
     let resp = app
@@ -130,7 +133,11 @@ async fn validated_limit_rejects_zero_and_negative() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "addresses limit=0 should be rejected");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "addresses limit=0 should be rejected"
+    );
 }
 
 #[tokio::test]
@@ -157,13 +164,14 @@ async fn validated_limit_rejects_above_max() {
     // Test wallets list with limit above max (assume max is 1000)
     let resp = app
         .clone()
-        .oneshot(get_auth(
-            &format!("/v1/wallets?limit=10000"),
-            &token,
-        ))
+        .oneshot(get_auth("/v1/wallets?limit=10000", &token))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "limit above max should be rejected");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "limit above max should be rejected"
+    );
 
     // Test addresses list with limit above max
     let resp = app
@@ -174,7 +182,11 @@ async fn validated_limit_rejects_above_max() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "addresses limit above max should be rejected");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "addresses limit above max should be rejected"
+    );
 }
 
 #[tokio::test]
@@ -204,9 +216,14 @@ async fn validated_limit_defaults_when_absent() {
         .oneshot(get_auth("/v1/wallets", &token))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "wallets list should use default limit");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "wallets list should use default limit"
+    );
     let j = body_json(resp).await;
-    assert!(j["data"].is_array(), "should return data array");
+    // Paged routes wrap `{ data, next_cursor }` inside the standard envelope's `data`.
+    assert!(j["data"]["data"].is_array(), "should return data array");
 
     // Test addresses list without limit parameter
     let resp = app
@@ -217,9 +234,14 @@ async fn validated_limit_defaults_when_absent() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "addresses list should use default limit");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "addresses list should use default limit"
+    );
     let j = body_json(resp).await;
-    assert!(j["data"].is_array(), "should return data array");
+    // Paged routes wrap `{ data, next_cursor }` inside the standard envelope's `data`.
+    assert!(j["data"]["data"].is_array(), "should return data array");
 }
 
 #[tokio::test]
@@ -278,7 +300,11 @@ async fn list_addresses_respects_limit_validation() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "valid limit should work for addresses");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "valid limit should work for addresses"
+    );
 }
 
 #[tokio::test]
@@ -311,7 +337,11 @@ async fn list_payment_links_respects_limit_validation() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "payment links should validate limit");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "payment links should validate limit"
+    );
 
     // Valid limit should work
     let resp = app
@@ -322,7 +352,11 @@ async fn list_payment_links_respects_limit_validation() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "valid limit should work for payment links");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "valid limit should work for payment links"
+    );
 }
 
 #[tokio::test]
@@ -355,7 +389,11 @@ async fn list_sponsored_transactions_respects_limit_validation() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "sponsored transactions should validate limit");
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "sponsored transactions should validate limit"
+    );
 
     // Valid limit should work
     let resp = app
@@ -366,5 +404,9 @@ async fn list_sponsored_transactions_respects_limit_validation() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "valid limit should work for sponsored transactions");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "valid limit should work for sponsored transactions"
+    );
 }

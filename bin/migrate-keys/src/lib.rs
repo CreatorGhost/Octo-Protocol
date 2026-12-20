@@ -92,7 +92,8 @@ pub async fn migrate(
                     &new_sealed.nonce,
                     &new_sealed.salt,
                     i16::from(new_sealed.scheme),
-                    ciphertext,
+                    // Idempotency guard: only rewrite the row if it still carries the scheme we read.
+                    scheme,
                 )
                 .await
                 .with_context(|| format!("reseal_wallet DB update for {}", wallet.id))?;

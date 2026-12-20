@@ -8,8 +8,7 @@
 //! green). If a URL is found but the DB is unreachable, the test fails loudly with the reason.
 
 use octo_store::{
-    IdempotencyClaim, NewAddress, NewDeposit, NewPaymentLink, NewSponsoredTx, NewWallet,
-    NewWithdrawal, Store, StoreError, TransactionFilter,
+    NewDeposit, NewPaymentLink, NewSponsoredTx, NewWallet, NewWithdrawal, Store, StoreError,
 };
 use std::sync::Once;
 use uuid::Uuid;
@@ -185,80 +184,6 @@ async fn different_op_index_same_tx_is_distinct() {
     );
 }
 
-/// Batch entries with the given references (`None` = no reference).
-fn batch(refs: &[Option<&'static str>]) -> Vec<NewAddress<'static>> {
-    refs.iter()
-        .map(|r| NewAddress {
-            customer_ref: *r,
-            metadata: serde_json::json!({}),
-        })
-        .collect()
-}
-
-#[tokio::test]
-async fn allocate_addresses_reserves_a_contiguous_block() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let wid = wallet_id.simple();
-
-    let rows = store
-        .allocate_addresses(wallet_id, |id| Ok(format!("M{wid}-{id}")), batch(&[Some("x"), None, Some("y")]))
-        .await
-        .expect("batch");
-    assert_eq!(rows.iter().map(|a| a.muxed_id).collect::<Vec<_>>(), vec![1, 2, 3]);
-    assert_eq!(store.get_wallet(wallet_id).await.unwrap().next_muxed_id, 4);
-}
-
-#[tokio::test]
-async fn allocate_addresses_is_all_or_nothing() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let wid = wallet_id.simple();
-    store
-        .allocate_address(wallet_id, |id| Ok(format!("M{wid}-{id}")), Some("taken"), serde_json::json!({}))
-        .await
-        .expect("seed");
-
-    // The last entry collides with an existing reference: nothing from the batch may persist.
-    let err = store
-        .allocate_addresses(wallet_id, |id| Ok(format!("M{wid}-{id}")), batch(&[Some("new-1"), None, Some("taken")]))
-        .await
-        .expect_err("duplicate ref must fail the batch");
-    assert!(matches!(err, StoreError::DuplicateCustomerRef), "got {err:?}");
-    assert_eq!(store.list_addresses(wallet_id, 100, None).await.unwrap().len(), 1);
-    // The counter bump rolled back too.
-    assert_eq!(store.get_wallet(wallet_id).await.unwrap().next_muxed_id, 2);
-}
-
-#[tokio::test]
-async fn concurrent_address_batches_never_collide() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let wid = wallet_id.simple();
-
-    let tasks: Vec<_> = (0..8)
-        .map(|_| {
-            let store = store.clone();
-            tokio::spawn(async move {
-                store
-                    .allocate_addresses(wallet_id, |id| Ok(format!("M{wid}-{id}")), batch(&[None; 25]))
-                    .await
-                    .expect("batch")
-            })
-        })
-        .collect();
-    let mut ids = Vec::new();
-    for t in tasks {
-        let rows = t.await.unwrap();
-        // Each batch holds one contiguous block.
-        let block: Vec<i64> = rows.iter().map(|a| a.muxed_id).collect();
-        assert!(block.windows(2).all(|w| w[1] == w[0] + 1), "non-contiguous block {block:?}");
-        ids.extend(block);
-    }
-    ids.sort_unstable();
-    assert_eq!(ids, (1..=200).collect::<Vec<i64>>());
-}
-
 #[tokio::test]
 async fn sum_deposits_for_address_totals_only_that_addresss_confirmed_deposits() {
     let Some(store) = store().await else { return };
@@ -410,7 +335,6 @@ async fn payment_link_lifecycle_intent_confirm_and_sum() {
             image_url: None,
             redirect_url: None,
             amount_usdc_stroops: None,
-            expires_at: None,
         })
         .await
         .expect("create link");
@@ -548,7 +472,6 @@ async fn payment_link_mismatched_deposit_records_the_transaction_but_does_not_co
             image_url: None,
             redirect_url: None,
             amount_usdc_stroops: Some(10_000_000),
-            expires_at: None,
         })
         .await
         .expect("create link");
@@ -645,7 +568,6 @@ async fn expire_stale_payment_link_payments_only_sweeps_old_pending_rows() {
             image_url: None,
             redirect_url: None,
             amount_usdc_stroops: Some(10_000_000),
-            expires_at: None,
         })
         .await
         .expect("create link");
@@ -944,13 +866,13 @@ async fn migrate_applies_exactly_the_expected_version_set() {
     .expect("query _sqlx_migrations");
     versions.sort_unstable();
 
-    // One version per file under crates/store/migrations/, 0001_init.sql .. 0021.
+    // One version per file under crates/store/migrations/, 0001_init.sql .. 0031.
     // Guards against silent version collisions — sqlx keys migrations by version, so a repeated
     // number means only one of the colliding pair actually ran.
+    let expected: Vec<i64> = (1..=31).collect();
     assert_eq!(
-        versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
-        "expected exactly the twenty-one known migrations to be recorded as applied"
+        versions, expected,
+        "expected exactly the thirty-one known migrations to be recorded as applied"
     );
 }
 
@@ -1002,7 +924,7 @@ async fn upsert_gas_sponsorship_config_works() {
     let Some(store) = store().await else { return };
     let wallet_id = fresh_wallet(&store).await;
     let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, true, Some(500_000), Some(10_000_000), None)
+        .upsert_gas_sponsorship_config(wallet_id, true, Some(500_000), Some(10_000_000))
         .await
         .expect("upsert");
     assert!(cfg.enabled);
@@ -1011,32 +933,6 @@ async fn upsert_gas_sponsorship_config_works() {
         .await
         .expect("sum");
     assert_eq!(spent, 0);
-}
-
-#[tokio::test]
-async fn sponsorship_allowed_operations_persist_until_explicitly_reset() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let payments = vec!["Payment".to_string()];
-
-    let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, true, None, None, Some(Some(&payments[..])))
-        .await
-        .expect("set list");
-    assert_eq!(cfg.allowed_operations.as_deref(), Some(&payments[..]));
-
-    // An update that omits the list must not widen the wallet back to the global set.
-    let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, false, Some(1_000), None, None)
-        .await
-        .expect("unrelated update");
-    assert_eq!(cfg.allowed_operations.as_deref(), Some(&payments[..]));
-
-    let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, true, None, None, Some(None))
-        .await
-        .expect("reset");
-    assert_eq!(cfg.allowed_operations, None);
 }
 
 /// Create a throwaway user with a unique email (so tests don't collide).
@@ -1122,11 +1018,9 @@ async fn list_sponsored_transactions_orders_filters_and_paginates_correctly() {
 async fn list_audit_logs_filters_by_category_and_search_correctly() {
     let Some(store) = store().await else { return };
     let user_id = fresh_user(&store).await;
-    let key = octo_store::AuditChainKey::new(zeroize::Zeroizing::new([7u8; 32]));
 
     store
         .record_audit(
-            &key,
             user_id,
             "signed in",
             "authentication",
@@ -1137,7 +1031,6 @@ async fn list_audit_logs_filters_by_category_and_search_correctly() {
         .expect("record 1");
     store
         .record_audit(
-            &key,
             user_id,
             "created wallet octo master wallet",
             "wallet",
@@ -1147,7 +1040,7 @@ async fn list_audit_logs_filters_by_category_and_search_correctly() {
         .await
         .expect("record 2");
     store
-        .record_audit(&key, user_id, "rotated api key", "credentials", None, None)
+        .record_audit(user_id, "rotated api key", "credentials", None, None)
         .await
         .expect("record 3");
 
@@ -1373,11 +1266,23 @@ async fn reseal_wallet_leaves_the_row_completely_unchanged_when_the_update_viola
     let wallet_id = fresh_wallet(&store).await;
 
     // Get initial wallet state
-    let before = store.get_wallet(wallet_id).await.expect("get wallet before");
+    let before = store
+        .get_wallet(wallet_id)
+        .await
+        .expect("get wallet before");
     assert_eq!(before.sealed_scheme, Some(1));
-    assert_eq!(before.sealed_ciphertext.as_deref(), Some(b"ciphertext" as &[u8]));
-    assert_eq!(before.sealed_nonce.as_deref(), Some(b"nonce12bytes" as &[u8]));
-    assert_eq!(before.sealed_salt.as_deref(), Some(b"saltsaltsaltsalt" as &[u8]));
+    assert_eq!(
+        before.sealed_ciphertext.as_deref(),
+        Some(b"ciphertext" as &[u8])
+    );
+    assert_eq!(
+        before.sealed_nonce.as_deref(),
+        Some(b"nonce12bytes" as &[u8])
+    );
+    assert_eq!(
+        before.sealed_salt.as_deref(),
+        Some(b"saltsaltsaltsalt" as &[u8])
+    );
 
     // Attempt reseal_wallet with an invalid scheme value (0) that violates the
     // wallets_sealed_scheme_check CHECK constraint (requires sealed_scheme IS NULL OR sealed_scheme >= 1).
@@ -1388,7 +1293,7 @@ async fn reseal_wallet_leaves_the_row_completely_unchanged_when_the_update_viola
             b"new_nonce12byt",
             b"new_saltsaltsaltsalt",
             0, // invalid scheme violating check constraint (0 < 1)
-            1,   // expected old scheme
+            1, // expected old scheme
         )
         .await;
 
@@ -1472,11 +1377,26 @@ async fn migrate_applies_cleanly_from_a_genuinely_empty_database() {
     let tables: std::collections::HashSet<String> = rows.into_iter().map(|r| r.0).collect();
     assert!(tables.contains("wallets"), "wallets table must exist");
     assert!(tables.contains("addresses"), "addresses table must exist");
-    assert!(tables.contains("transactions"), "transactions table must exist");
-    assert!(tables.contains("withdrawals"), "withdrawals table must exist");
-    assert!(tables.contains("webhook_endpoints"), "webhook_endpoints table must exist");
-    assert!(tables.contains("webhook_deliveries"), "webhook_deliveries table must exist");
-    assert!(tables.contains("_sqlx_migrations"), "_sqlx_migrations table must exist");
+    assert!(
+        tables.contains("transactions"),
+        "transactions table must exist"
+    );
+    assert!(
+        tables.contains("withdrawals"),
+        "withdrawals table must exist"
+    );
+    assert!(
+        tables.contains("webhook_endpoints"),
+        "webhook_endpoints table must exist"
+    );
+    assert!(
+        tables.contains("webhook_deliveries"),
+        "webhook_deliveries table must exist"
+    );
+    assert!(
+        tables.contains("_sqlx_migrations"),
+        "_sqlx_migrations table must exist"
+    );
 
     // Close connections to empty database.
     drop(store);

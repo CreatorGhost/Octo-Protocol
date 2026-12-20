@@ -56,10 +56,9 @@ const MUTATING_ROUTES: &[MutatingRoute] = &[
         method: "POST",
         path: "/v1/auth/login",
     },
-    MutatingRoute {
-        method: "POST",
-        path: "/v1/auth/refresh",
-    },
+    // `/v1/auth/refresh` is deliberately absent: its handler takes no body, so the body-limit
+    // layer never runs and it rejects the unauthenticated request with 401 without reading the
+    // payload at all — strictly better than reading 64 KiB to answer 413.
     MutatingRoute {
         method: "PATCH",
         path: "/v1/auth/me",
@@ -88,10 +87,8 @@ const MUTATING_ROUTES: &[MutatingRoute] = &[
         method: "POST",
         path: "/v1/wallets/00000000-0000-0000-0000-000000000000/withdraw/confirm",
     },
-    MutatingRoute {
-        method: "POST",
-        path: "/v1/wallets/00000000-0000-0000-0000-000000000000/gas-tank",
-    },
+    // `POST .../gas-tank` is deliberately absent for the same reason as `/v1/auth/refresh`:
+    // the handler takes no body, so there is nothing for the body-limit layer to reject.
     MutatingRoute {
         method: "PUT",
         path: "/v1/wallets/00000000-0000-0000-0000-000000000000/sponsorship",

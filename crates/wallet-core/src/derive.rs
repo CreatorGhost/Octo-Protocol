@@ -35,13 +35,28 @@ const BIP39_SEED_LEN: usize = 64;
 /// is syntactically invalid or fails checksum validation.
 pub fn validate_seed_phrase(phrase: &str) -> Result<(), WalletError> {
     // Validate mnemonic syntax, wordlist membership, and checksum.
-    Mnemonic::from_phrase(phrase, Language::English)
-        .map_err(|_| WalletError::InvalidMnemonic)?;
+    Mnemonic::from_phrase(phrase, Language::English).map_err(map_mnemonic_error)?;
     Ok(())
+}
+
+/// Keep a failed checksum distinguishable from "not a mnemonic at all": one means a single
+/// mistyped word, the other a phrase that was never valid. Collapsing both loses that signal.
+fn map_mnemonic_error(e: bip39::ErrorKind) -> WalletError {
+    match e {
+        bip39::ErrorKind::InvalidChecksum => WalletError::InvalidChecksum,
+        _ => WalletError::InvalidMnemonic,
+    }
 }
 
 /// A BIP39 seed (the 64-byte output of mnemonic + passphrase), zeroized on drop.
 pub struct WalletSeed(Zeroizing<Vec<u8>>);
+
+impl std::fmt::Debug for WalletSeed {
+    /// Redacted: secret material must never reach logs or panic messages.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WalletSeed(<redacted>)")
+    }
+}
 
 impl WalletSeed {
     /// Generate a fresh 12-word mnemonic and return both it and its seed.
@@ -80,12 +95,9 @@ impl WalletSeed {
     /// Validates both that each word belongs to the BIP-39 wordlist and that the phrase's
     /// built-in checksum bits verify. Wordlist membership alone is not sufficient validation.
     pub fn from_phrase(phrase: &str) -> Result<WalletSeed, WalletError> {
-        // Enforce wordlist and checksum validation before constructing secret material.
-        validate_seed_phrase(phrase)?;
-        let mnemonic = Mnemonic::from_phrase(phrase, Language::English).map_err(|e| match e {
-            bip39::ErrorKind::InvalidChecksum => WalletError::InvalidChecksum,
-            _ => WalletError::InvalidMnemonic,
-        })?;
+        // Wordlist and checksum are validated by this parse, before any secret material exists.
+        let mnemonic =
+            Mnemonic::from_phrase(phrase, Language::English).map_err(map_mnemonic_error)?;
         let seed = Seed::new(&mnemonic, "");
         Ok(WalletSeed(Zeroizing::new(seed.as_bytes().to_vec())))
     }
@@ -311,9 +323,16 @@ mod tests {
     fn from_phrase_rejects_every_sourced_checksum_invalid_vector() {
         for &vector in SOURCED_CHECKSUM_INVALID_VECTORS {
             let res = WalletSeed::from_phrase(vector);
+            // WalletSeed has no Debug impl by design, so only the error side is reported.
+            // The list mixes bad checksums with bad word counts/tokens, so either rejection
+            // variant is correct here; what matters is that none of them is accepted.
             assert!(
-                matches!(res, Err(WalletError::InvalidMnemonic)),
-                "from_phrase must reject checksum-invalid vector {vector:?}, got {res:?}"
+                matches!(
+                    res,
+                    Err(WalletError::InvalidMnemonic | WalletError::InvalidChecksum)
+                ),
+                "from_phrase must reject vector {vector:?}, got {:?}",
+                res.as_ref().err()
             );
         }
     }
@@ -346,12 +365,19 @@ mod tests {
             let val_res = validate_seed_phrase(vector);
             let seed_res = WalletSeed::from_phrase(vector);
             assert!(
-                matches!(val_res, Err(WalletError::InvalidMnemonic)),
+                matches!(
+                    val_res,
+                    Err(WalletError::InvalidMnemonic | WalletError::InvalidChecksum)
+                ),
                 "validate_seed_phrase must reject {vector:?}"
             );
-            assert!(
-                matches!(seed_res, Err(WalletError::InvalidMnemonic)),
-                "from_phrase must reject {vector:?}"
+            // The pre-flight check and the real parse must never disagree: a phrase that
+            // validate_seed_phrase waves through but from_phrase rejects (or vice versa) would
+            // mean callers get different answers depending on which one they happened to call.
+            assert_eq!(
+                format!("{:?}", val_res.err()),
+                format!("{:?}", seed_res.as_ref().err()),
+                "validate_seed_phrase and from_phrase disagree on {vector:?}"
             );
         }
     }
@@ -360,7 +386,7 @@ mod tests {
     fn validate_seed_phrase_never_returns_secret_material_even_on_success() {
         // Assert at type level that validate_seed_phrase produces unit () and holds no secret state.
         let result: Result<(), WalletError> = validate_seed_phrase(VECTOR_MNEMONIC);
-        assert_eq!(result.unwrap(), ());
+        assert!(result.is_ok());
         assert_eq!(std::mem::size_of::<()>(), 0);
     }
 

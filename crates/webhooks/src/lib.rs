@@ -35,6 +35,9 @@ pub const RESPONSE_SNIPPET_MAX_BYTES: usize = 1024;
 /// Extra bytes read past the snippet cap so a secret straddling the cut is still redacted.
 const REDACTION_SLACK_BYTES: usize = 1024;
 
+/// Upper bound on a `Retry-After` hint we will wait for, so a hostile endpoint cannot stall us.
+pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(30);
+
 /// Default retry policy: 3 attempts, ~1s then ~2s backoff, bounded by the delivery timeout.
 fn default_retry_policy() -> RetryPolicy {
     RetryPolicy {
@@ -52,6 +55,10 @@ struct AttemptOutcome {
     status: Option<u16>,
     /// Redacted, truncated response body.
     body_snippet: Option<String>,
+    /// Bounded `Retry-After` hint from the endpoint, if it sent a usable one.
+    retry_after: Option<Duration>,
+    /// Endpoint was deleted or deactivated mid-delivery, so no request was sent.
+    withdrawn: bool,
 }
 
 impl AttemptOutcome {
@@ -63,48 +70,20 @@ impl AttemptOutcome {
 // Transport errors and 5xx are transient; any other non-2xx is the endpoint's final answer.
 impl Retriable for AttemptOutcome {
     fn is_retriable(&self) -> bool {
-        self.status.is_none_or(|s| s >= 500)
+        !self.withdrawn && self.status.is_none_or(|s| s >= 500)
     }
 }
 
-/// Delivery-log statuses written by the sender.
-pub mod status {
-    pub const DELIVERED: &str = "delivered";
-    /// Never attempted (unsafe URL) or a diagnostic ping that failed.
-    pub const FAILED: &str = "failed";
-    /// Terminal: retries exhausted or a non-retriable answer (#458).
-    pub const DEAD: &str = "dead";
-}
-
-/// Event type of the diagnostic ping sent by [`WebhookSender::send_ping`].
-pub const PING_EVENT: &str = "ping";
-
-/// Env var holding the dead-delivery streak that auto-disables an endpoint (unset = never).
-pub const AUTO_DISABLE_ENV: &str = "OCTO_WEBHOOK_AUTO_DISABLE_AFTER";
-
-/// The final, logged result of sending one event to one endpoint.
-#[derive(Debug, Clone)]
-pub struct DeliveryResult {
-    /// Delivery-log row id; `None` only if writing the log row itself failed.
-    pub delivery_id: Option<Uuid>,
-    pub status: &'static str,
-    pub attempts: i32,
-    pub response_code: Option<i32>,
-}
-
-impl DeliveryResult {
-    pub fn is_delivered(&self) -> bool {
-        self.status == status::DELIVERED
+/// Parse a `Retry-After` header given in delta-seconds, clamped to [`RETRY_AFTER_MAX`].
+///
+/// HTTP-date values and anything malformed return `None`, so the caller falls back to backoff.
+pub fn parse_retry_after(raw: &str) -> Option<Duration> {
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-}
-
-/// How a send is retried, labelled on failure, and whether it feeds the auto-disable streak.
-#[derive(Clone, Copy)]
-enum SendKind {
-    /// A real event: full retry policy, `dead` on failure, counts toward auto-disable.
-    Event,
-    /// A diagnostic ping: one attempt, `failed` on failure, never disables the endpoint.
-    Ping,
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs).min(RETRY_AFTER_MAX))
 }
 
 /// Sends signed webhooks for a wallet's active endpoints, with retry + delivery logging.
@@ -114,7 +93,6 @@ pub struct WebhookSender {
     http: reqwest::Client,
     retry_policy: RetryPolicy,
     delivery_timeout: Duration,
-    auto_disable_after: Option<i32>,
 }
 
 impl WebhookSender {
@@ -128,14 +106,7 @@ impl WebhookSender {
                 .unwrap_or_default(),
             retry_policy: default_retry_policy(),
             delivery_timeout: DEFAULT_DELIVERY_TIMEOUT,
-            auto_disable_after: auto_disable_after_from_env(),
         }
-    }
-
-    /// Deactivate an endpoint after `n` consecutive dead deliveries (`None` disables the feature).
-    pub fn with_auto_disable_after(mut self, n: Option<i32>) -> Self {
-        self.auto_disable_after = n.filter(|n| *n > 0);
-        self
     }
 
     /// Set a custom total delivery timeout ceiling per endpoint, across all retries (default 20s).
@@ -166,103 +137,33 @@ impl WebhookSender {
             "event": event.event_type,
             "data": event.data,
         });
+        // Fail closed: never sign or send a substitute (e.g. empty) body.
+        let body_bytes = match serde_json::to_vec(&body) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!(error = ?e, "could not serialize webhook body");
+                return 0;
+            }
+        };
 
         let mut delivered = 0;
         for ep in endpoints {
-            let result = self
-                .send(&ep, &event.event_type, &body, SendKind::Event)
-                .await;
-            if result.is_delivered() {
+            if !is_safe_url(&ep.url) {
+                tracing::warn!(endpoint_id = %ep.id, url = %redact_url(&ep.url), "skipping webhook to unsafe URL");
+                let _ = self
+                    .store
+                    .log_webhook_delivery(ep.id, &event.event_type, &body, "failed", 0, None, None)
+                    .await;
+                continue;
+            }
+            if self
+                .deliver_with_retry(&ep, &event.event_type, &body, &body_bytes)
+                .await
+            {
                 delivered += 1;
             }
         }
         delivered
-    }
-
-    /// Send a signed `ping` to one endpoint so its owner can verify their receiver (#456).
-    ///
-    /// Goes through the same SSRF check, signing and delivery log as real events, but makes a
-    /// single attempt and never counts toward auto-disable. Callers enforce ownership.
-    pub async fn send_ping(&self, ep: &octo_store::WebhookEndpoint) -> DeliveryResult {
-        let body = json!({
-            "event": PING_EVENT,
-            "data": { "endpoint_id": ep.id, "sent_at": unix_now() },
-        });
-        self.send(ep, PING_EVENT, &body, SendKind::Ping).await
-    }
-
-    /// Re-send a past delivery's event to its endpoint (#457). Callers enforce ownership.
-    ///
-    /// The original `event` and `data` are reused verbatim; `redelivery_of` and a fresh
-    /// `redelivered_at` are added so the body, and therefore the signature, is new.
-    pub async fn redeliver(
-        &self,
-        ep: &octo_store::WebhookEndpoint,
-        original: &octo_store::WebhookDelivery,
-    ) -> DeliveryResult {
-        let body = json!({
-            "event": original.event_type,
-            "data": original.payload.get("data").cloned().unwrap_or(serde_json::Value::Null),
-            "redelivery_of": original.id,
-            "redelivered_at": unix_now(),
-        });
-        self.send(ep, &original.event_type, &body, SendKind::Event)
-            .await
-    }
-
-    /// SSRF-check, sign and deliver `body` to one endpoint, logging the outcome.
-    async fn send(
-        &self,
-        ep: &octo_store::WebhookEndpoint,
-        event_type: &str,
-        body: &serde_json::Value,
-        kind: SendKind,
-    ) -> DeliveryResult {
-        if !is_safe_url(&ep.url) {
-            tracing::warn!(url = %ep.url, "skipping webhook to unsafe URL");
-            return self.log_unsent(ep.id, event_type, body).await;
-        }
-        let body_bytes = serde_json::to_vec(body).unwrap_or_default();
-        let result = self
-            .deliver_with_retry(ep, event_type, body, &body_bytes, kind)
-            .await;
-
-        if matches!(kind, SendKind::Event) {
-            let dead = !result.is_delivered();
-            match self
-                .store
-                .record_webhook_endpoint_outcome(ep.id, dead, self.auto_disable_after)
-                .await
-            {
-                Ok(true) => tracing::warn!(
-                    endpoint_id = %ep.id,
-                    threshold = ?self.auto_disable_after,
-                    "webhook endpoint auto-disabled after consecutive dead deliveries"
-                ),
-                Ok(false) => {}
-                Err(e) => tracing::warn!(error = ?e, "could not update endpoint delivery streak"),
-            }
-        }
-        result
-    }
-
-    async fn log_unsent(
-        &self,
-        endpoint_id: Uuid,
-        event_type: &str,
-        body: &serde_json::Value,
-    ) -> DeliveryResult {
-        let delivery_id = self
-            .store
-            .log_webhook_delivery(endpoint_id, event_type, body, status::FAILED, 0, None, None)
-            .await
-            .ok();
-        DeliveryResult {
-            delivery_id,
-            status: status::FAILED,
-            attempts: 0,
-            response_code: None,
-        }
     }
 
     /// Deliver to one endpoint via `octo_resilience::execute`, then log the final outcome.
@@ -272,22 +173,8 @@ impl WebhookSender {
         event_type: &str,
         body: &serde_json::Value,
         body_bytes: &[u8],
-        kind: SendKind,
-    ) -> DeliveryResult {
-        let (policy, failed_status) = match kind {
-            SendKind::Event => (self.retry_policy.clone(), status::DEAD),
-            SendKind::Ping => (
-                RetryPolicy {
-                    max_attempts: 1,
-                    ..self.retry_policy.clone()
-                },
-                status::FAILED,
-            ),
-        };
-        let Some(signature) = sign::sign(ep.secret.as_bytes(), body_bytes) else {
-            tracing::error!(endpoint_id = %ep.id, "could not sign webhook");
-            return self.log_unsent(ep.id, event_type, body).await;
-        };
+    ) -> bool {
+        let signature = sign::sign(ep.secret.as_bytes(), body_bytes);
         // Fresh per delivery and never tripping: one endpoint's outage must not gate another's.
         let circuit = CircuitBreaker::new(u32::MAX, Duration::ZERO);
         // Atomic (not Cell) so the dispatch future stays `Send` for callers that spawn it.
@@ -298,63 +185,85 @@ impl WebhookSender {
 
         let result = tokio::time::timeout(
             self.delivery_timeout,
-            octo_resilience::execute(&circuit, &policy, CallKind::ReadOnly, move || {
-                attempts_ref.fetch_add(1, Ordering::Relaxed);
-                async move {
-                    let outcome = self.attempt_once(ep, signature_ref, body_bytes).await;
-                    *last_ref.lock().unwrap() = outcome.clone();
-                    if outcome.is_success() {
-                        Ok(outcome)
-                    } else {
+            octo_resilience::execute(
+                &circuit,
+                &self.retry_policy,
+                CallKind::ReadOnly,
+                move || {
+                    attempts_ref.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        // Re-checked before every attempt, so queued retries never reach a deleted endpoint.
+                        let outcome = if self.endpoint_withdrawn(ep.id).await {
+                            AttemptOutcome {
+                                withdrawn: true,
+                                ..AttemptOutcome::default()
+                            }
+                        } else {
+                            self.attempt_once(ep, signature_ref, body_bytes).await
+                        };
+                        *last_ref.lock().unwrap() = outcome.clone();
+                        if outcome.is_success() {
+                            return Ok(outcome);
+                        }
+                        // Honor the endpoint's hint before the next attempt; the outer deadline still bounds it.
+                        let more =
+                            attempts_ref.load(Ordering::Relaxed) < self.retry_policy.max_attempts;
+                        if let (true, true, Some(hint)) =
+                            (more, outcome.is_retriable(), outcome.retry_after)
+                        {
+                            tokio::time::sleep(hint).await;
+                        }
                         Err(outcome)
                     }
-                }
-            }),
+                },
+            ),
         )
         .await;
 
-        let (final_status, outcome) = match result {
-            Ok(Ok(outcome)) => (status::DELIVERED, outcome),
-            Ok(Err(ResilienceError::Exhausted(outcome))) => (failed_status, outcome),
-            Ok(Err(ResilienceError::Circuit)) => (failed_status, take_last(&last)),
+        let (status, outcome) = match result {
+            Ok(Ok(outcome)) => ("delivered", outcome),
+            Ok(Err(ResilienceError::Exhausted(outcome))) => ("failed", outcome),
+            Ok(Err(ResilienceError::Circuit)) => ("failed", take_last(&last)),
+            Ok(Err(ResilienceError::Cancelled)) => {
+                tracing::warn!(
+                    endpoint_id = %ep.id,
+                    url = %redact_url(&ep.url),
+                    "webhook delivery cancelled by caller"
+                );
+                ("failed", take_last(&last))
+            }
             Err(_) => {
                 tracing::warn!(
                     endpoint_id = %ep.id,
-                    url = %ep.url,
+                    url = %redact_url(&ep.url),
                     timeout_secs = self.delivery_timeout.as_secs(),
                     "webhook delivery exceeded overall deadline"
                 );
-                (failed_status, take_last(&last))
+                ("failed", take_last(&last))
             }
         };
 
-        let kind_label = match kind {
-            SendKind::Event => "event",
-            SendKind::Ping => "ping",
-        };
-        octo_metrics::WEBHOOK_DELIVERIES.inc(&[kind_label, final_status]);
-        let attempts = attempts.load(Ordering::Relaxed).max(1) as i32;
-        let response_code = outcome.status.map(i32::from);
-        let delivery_id = self
+        let _ = self
             .store
             .log_webhook_delivery(
                 ep.id,
                 event_type,
                 body,
-                final_status,
-                attempts,
-                response_code,
+                status,
+                attempts.load(Ordering::Relaxed).max(1) as i32,
+                outcome.status.map(i32::from),
                 outcome.body_snippet.as_deref(),
             )
-            .await
-            .map_err(|e| tracing::warn!(error = ?e, "could not log webhook delivery"))
-            .ok();
-        DeliveryResult {
-            delivery_id,
-            status: final_status,
-            attempts,
-            response_code,
-        }
+            .await;
+        status == "delivered"
+    }
+
+    /// True unless the endpoint is still active; a lookup error fails closed.
+    async fn endpoint_withdrawn(&self, id: Uuid) -> bool {
+        !matches!(
+            self.store.webhook_endpoint_is_dispatchable(id).await,
+            Ok(true)
+        )
     }
 
     /// One signed POST. Reads at most a bounded prefix of the response body.
@@ -365,7 +274,7 @@ impl WebhookSender {
         body_bytes: &[u8],
     ) -> AttemptOutcome {
         if !is_safe_delivery_url(&ep.url).await {
-            tracing::warn!(url = %ep.url, "webhook destination resolved to a non-public address");
+            tracing::warn!(endpoint_id = %ep.id, url = %redact_url(&ep.url), "webhook destination resolved to a non-public address");
             return AttemptOutcome::default();
         }
         let resp = self
@@ -394,9 +303,16 @@ impl WebhookSender {
             }
         }
 
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after);
         AttemptOutcome {
             status: Some(status),
             body_snippet: response_snippet(&raw, &[signature, ep.secret.as_str()]),
+            retry_after,
+            withdrawn: false,
         }
     }
 }
@@ -407,7 +323,7 @@ async fn is_safe_delivery_url(url: &str) -> bool {
     if !is_safe_url(url) {
         return false;
     }
-    if std::env::var("OCTO_ALLOW_LOCAL_WEBHOOKS").as_deref() == Ok("1") {
+    if allow_local_webhooks() {
         return true;
     }
     let Ok(parsed) = reqwest::Url::parse(url) else {
@@ -434,27 +350,21 @@ async fn is_safe_delivery_url(url: &str) -> bool {
     }
 }
 
-/// Seconds since the Unix epoch, for envelope timestamps.
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
-}
-
-/// Read [`AUTO_DISABLE_ENV`]; unset, unparsable or non-positive means auto-disable is off.
-fn auto_disable_after_from_env() -> Option<i32> {
-    parse_auto_disable_after(std::env::var(AUTO_DISABLE_ENV).ok().as_deref())
-}
-
-fn parse_auto_disable_after(raw: Option<&str>) -> Option<i32> {
-    raw.and_then(|v| v.trim().parse::<i32>().ok())
-        .filter(|n| *n > 0)
-}
-
 /// Take the last attempt's outcome, tolerating a poisoned lock (logging must still happen).
 fn take_last(last: &Mutex<AttemptOutcome>) -> AttemptOutcome {
     std::mem::take(&mut *last.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Scheme, host and port only: paths and queries often carry tokens, so logs never receive them.
+fn redact_url(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return "<unparseable>".to_owned();
+    };
+    let host = parsed.host_str().unwrap_or("<no-host>");
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
 }
 
 /// Redact `secrets` from a response body and truncate it to [`RESPONSE_SNIPPET_MAX_BYTES`] on a
@@ -491,6 +401,12 @@ pub fn is_safe_url(url: &str) -> bool {
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
         return false;
     }
+    // Refuse an empty authority (`http:///host`) before anything parses it: the `url` crate
+    // promotes the first path segment to the host, so the target checked below would not be the
+    // one every HTTP client connects to. Ambiguous input is rejected, not guessed at.
+    if !has_authority(url) {
+        return false;
+    }
     // Dev/test escape hatch: allow loopback/private targets only when explicitly opted in.
     if allow_local_webhooks() {
         return true;
@@ -508,6 +424,15 @@ pub fn is_safe_url(url: &str) -> bool {
         Ok(IpAddr::V6(v6)) => is_public_ipv6(v6),
         Err(_) => is_public_hostname(host),
     }
+}
+
+/// Whether the URL carries a non-empty authority between `://` and the start of the path.
+fn has_authority(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |end| &rest[..end]);
+    !authority.is_empty()
 }
 
 pub fn allow_local_webhooks() -> bool {
@@ -543,16 +468,15 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_multicast())
 }
 
-/// IPv6: an IPv4-mapped address (`::ffff:a.b.c.d`) is judged by its embedded IPv4 — that's what
-/// the socket reaches. Otherwise reject unspecified (`::`), loopback, link-local (fe80::/10),
-/// unique-local (fc00::/7) and multicast.
+/// IPv6: an address embedding an IPv4 one — mapped (`::ffff:a.b.c.d`) or compatible
+/// (`::a.b.c.d`) — is judged by that IPv4, since that's what the socket reaches. Otherwise
+/// reject unspecified (`::`), loopback, link-local (fe80::/10), unique-local (fc00::/7) and
+/// multicast.
 fn is_public_ipv6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
+    // `to_ipv4` covers the IPv4-mapped (`::ffff:a.b.c.d`) *and* the deprecated IPv4-compatible
+    // (`::a.b.c.d`) forms; `to_ipv4_mapped` misses the latter, which let `::127.0.0.1` through.
+    if let Some(v4) = ip.to_ipv4() {
         return is_public_ipv4(v4);
-    }
-    // Deprecated IPv4-compatible form (`::a.b.c.d`) is judged by its embedded IPv4 too.
-    if ip.segments()[..6].iter().all(|s| *s == 0) {
-        return ip.to_ipv4().is_some_and(is_public_ipv4);
     }
     let first = ip.segments()[0];
     !(ip.is_unspecified()
@@ -565,17 +489,44 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_safe_url, parse_auto_disable_after, response_snippet, RESPONSE_SNIPPET_MAX_BYTES,
+        is_safe_url, parse_retry_after, redact_url, response_snippet, RESPONSE_SNIPPET_MAX_BYTES,
     };
+    use std::time::Duration;
 
     #[test]
-    fn auto_disable_threshold_parses_only_positive_integers() {
-        assert_eq!(parse_auto_disable_after(Some("5")), Some(5));
-        assert_eq!(parse_auto_disable_after(Some(" 3 ")), Some(3));
-        assert_eq!(parse_auto_disable_after(Some("0")), None);
-        assert_eq!(parse_auto_disable_after(Some("-2")), None);
-        assert_eq!(parse_auto_disable_after(Some("ten")), None);
-        assert_eq!(parse_auto_disable_after(None), None);
+    fn retry_after_accepts_delta_seconds_and_clamps_to_the_ceiling() {
+        assert_eq!(parse_retry_after("0"), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(" 5 "), Some(Duration::from_secs(5)));
+        assert_eq!(parse_retry_after("3600"), Some(super::RETRY_AFTER_MAX));
+        assert_eq!(parse_retry_after("99999999999999999999999"), None);
+    }
+
+    #[test]
+    fn retry_after_falls_back_on_malformed_or_date_values() {
+        for raw in [
+            "",
+            "-1",
+            "+5",
+            "1.5",
+            "soon",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn redact_url_logs_only_scheme_host_and_port() {
+        // Query tokens, path secrets, userinfo and fragments must not reach logs.
+        assert_eq!(
+            redact_url("https://hooks.example.com/services/T0/SECRET?token=abc#frag"),
+            "https://hooks.example.com"
+        );
+        assert_eq!(
+            redact_url("https://user:pass@example.org:8443/x"),
+            "https://example.org:8443"
+        );
+        assert_eq!(redact_url("not a url"), "<unparseable>");
     }
 
     // --- Standard Public URLs ---
@@ -718,7 +669,9 @@ mod tests {
         // The hex spelling reqwest normalises to — previously slipped past the string check.
         assert!(!is_safe_url("http://[::ffff:7f00:1]/hook"));
         assert!(!is_safe_url("http://[::ffff:10.0.0.1]/hook"));
-        assert!(!is_safe_url("http://[::ffff:169.254.169.254]/latest/meta-data"));
+        assert!(!is_safe_url(
+            "http://[::ffff:169.254.169.254]/latest/meta-data"
+        ));
         assert!(!is_safe_url("http://[::ffff:a9fe:a9fe]/latest/meta-data"));
     }
 
@@ -762,5 +715,42 @@ mod tests {
         let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
         assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
         assert!(snippet.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_two_byte_char() {
+        // "a" + 1000×"é" is 2001 bytes; the byte-1024 cut falls inside an "é", so it backs off to 1023.
+        let body = format!("a{}", "é".repeat(1000));
+        let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
+        assert_eq!(snippet.len(), 1023);
+        assert!(snippet.starts_with('a') && snippet[1..].chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_three_byte_char() {
+        // 1024 % 3 == 1, so the cut lands one byte into a "€" and must back off to 1023.
+        let snippet = response_snippet("€".repeat(500).as_bytes(), &[]).unwrap();
+        assert_eq!(snippet.len(), 1023);
+        assert!(snippet.chars().all(|c| c == '€'));
+    }
+
+    #[test]
+    fn response_snippet_cut_lands_inside_a_four_byte_char() {
+        // Prefix of 2 bytes shifts the cut to 1024 - 2 = 1022 within the 4-byte emoji run.
+        let body = format!("ab{}", "😀".repeat(400));
+        let snippet = response_snippet(body.as_bytes(), &[]).unwrap();
+        assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
+        assert_eq!(snippet.len(), 1022);
+        assert!(snippet.starts_with("ab") && snippet[2..].chars().all(|c| c == '😀'));
+    }
+
+    #[test]
+    fn response_snippet_handles_a_raw_prefix_cut_mid_character() {
+        // The network reader can stop mid-char; the lossy decode must still yield valid UTF-8 within the cap.
+        let raw = "€".repeat(1000);
+        let cut = &raw.as_bytes()[..2048];
+        let snippet = response_snippet(cut, &[]).unwrap();
+        assert!(snippet.len() <= RESPONSE_SNIPPET_MAX_BYTES);
+        assert!(snippet.chars().all(|c| c == '€'));
     }
 }

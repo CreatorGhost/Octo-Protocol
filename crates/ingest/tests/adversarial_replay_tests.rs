@@ -108,6 +108,8 @@ async fn fresh_ingestor(store: &Store) -> (Ingestor, Uuid) {
 /// corruption, not just duplicate/missing counts).
 async fn build_pool(store: &Store, wallet_id: Uuid, n: usize) -> Vec<PaymentRecord> {
     let mut pool = Vec::with_capacity(n);
+    // Random per pool so re-runs against the same database don't collide on the dedup key.
+    let pool_ledger = ((Uuid::new_v4().as_u128() as u64) % 300_000_000) + 1;
     for i in 0..n {
         let addr = store
             .allocate_address(
@@ -119,9 +121,13 @@ async fn build_pool(store: &Store, wallet_id: Uuid, n: usize) -> Vec<PaymentReco
             .await
             .expect("allocate address");
 
+        // `process` decodes the operation id as a real Horizon TOID and skips anything that is
+        // not a plausible (ledger, tx order, op index) triple, so these ids must be real TOIDs.
+        // One ledger per pool, one transaction order per record, keeps them distinct.
+        let toid = ((pool_ledger << 32) | (((i as u64) + 1) << 12) | 1).to_string();
         pool.push(PaymentRecord {
-            id: format!("op-{wallet_id}-{i}"),
-            paging_token: format!("op-{wallet_id}-{i}"),
+            id: toid.clone(),
+            paging_token: toid,
             kind: "payment".into(),
             transaction_hash: Some(format!("hash-{wallet_id}-{i}")),
             transaction_successful: true,
