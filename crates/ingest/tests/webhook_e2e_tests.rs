@@ -100,7 +100,14 @@ async fn deposit_fires_signed_webhook() {
 
     // Process a plain deposit → records it and should fire the webhook.
     let rec = PaymentRecord {
-        id: format!("wh-op-{}", Uuid::new_v4().simple()),
+        // A real TOID: `process` decodes the operation id and skips anything implausible.
+        // Randomising the ledger also keeps re-runs from deduping against an earlier run.
+        id: {
+            let random = Uuid::new_v4().as_u128() as u64;
+            let ledger = (random % 300_000_000) + 1;
+            let tx_order = ((random >> 32) & 0xF_FFFF).max(1);
+            ((ledger << 32) | (tx_order << 12) | 1).to_string()
+        },
         paging_token: "pt".into(),
         kind: "payment".into(),
         // Must be unique per run: deposits dedup on (transaction hash, op index), so a fixed

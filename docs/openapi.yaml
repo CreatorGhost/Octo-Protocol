@@ -243,13 +243,6 @@ paths:
                 confirm:
                   type: boolean
                   description: Must be `true` to rotate an existing key.
-                expires_in_days:
-                  type: integer
-                  minimum: 1
-                  maximum: 365
-                  description: >
-                    Key lifetime in days. Must be between 1 and 365; out-of-range values are
-                    rejected with 400 rather than clamped.
       responses:
         "201":
           description: Created — the full key, shown once.
@@ -257,14 +250,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Envelope'
-        "400":
-          description: >
-            `expires_in_days` is outside 1..=365. Returns `bad_request` with the message
-            "expires_in_days must be between 1 and 365".
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
         "409":
           description: A key already exists and `confirm` was not `true`.
           content:
@@ -308,11 +293,6 @@ paths:
                   type: integer
                   nullable: true
                   description: Fixed amount in USDC stroops (7dp). Omit/null for a flexible-amount link.
-                expires_at:
-                  type: string
-                  format: date-time
-                  nullable: true
-                  description: Optional deadline (future, at most 365 days away). Omit for an open-ended link.
       responses:
         "201":
           description: Created
@@ -437,142 +417,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListPaymentLinkPaymentsResponse'
-  /v1/wallets/{id}/payment-links/{link_id}/cancel:
-    post:
-      summary: Cancel a payment link
-      description: >
-        Permanently close a link (idempotent, `write` scope). Pending payments become `cancelled`;
-        later deposits are late and never matched.
-      operationId: cancelPaymentLink
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-        - name: link_id
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PaymentLinkResponse'
-        "401":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "404":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-  /v1/wallets/{id}/sponsor/validate:
-    post:
-      summary: Dry-run a sponsorship
-      description: >
-        Same validation as `POST /sponsor` plus read-only dedup and budget projections. Never
-        signs, reserves budget or writes state.
-      operationId: validateSponsor
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      requestBody:
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                transaction_xdr:
-                  type: string
-                max_base_fee_stroops:
-                  type: integer
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SponsorValidateResponse'
-        "401":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "504":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-  /v1/wallets/{id}/withdraw/estimate:
-    get:
-      summary: Estimate a withdrawal's fee and reserve impact
-      operationId: withdrawEstimate
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-        - name: asset_code
-          in: query
-          schema:
-            type: string
-        - name: asset_issuer
-          in: query
-          schema:
-            type: string
-        - name: amount_stroops
-          in: query
-          schema:
-            type: integer
-        - name: operations
-          in: query
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 100
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/WithdrawEstimateResponse'
-        "400":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "401":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "504":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
   /v1/pay/{slug}:
     get:
       summary: Get a public payment link
@@ -624,17 +468,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaymentIntentResponse'
-        "429":
-          description: >
-            Rate limit exceeded (`too_many_requests`). The `Retry-After` header carries the
-            remaining window in whole seconds; wait at least that long before retrying.
-          headers:
-            Retry-After:
-              $ref: '#/components/headers/RetryAfter'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
   /v1/pay/{slug}/payments/{payment_id}:
     get:
       summary: Poll a payment's status
@@ -710,48 +543,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SubmitPaymentResponse'
-        "429":
-          description: >
-            Rate limit exceeded (`too_many_requests`). The `Retry-After` header carries the
-            remaining window in whole seconds; wait at least that long before retrying.
-          headers:
-            Retry-After:
-              $ref: '#/components/headers/RetryAfter'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-  /v1/uploads/signature:
-    post:
-      summary: Get a signed Cloudinary upload signature
-      description: >
-        Returns a short-lived signature the client uses to upload media directly to Cloudinary.
-        The signed params are exactly `folder` (server-pinned) and `timestamp`; the client must
-        send no other upload params. Caller-supplied params are not accepted. The response never
-        contains the API secret. If the server has no Cloudinary settings configured, this
-        endpoint answers 503 (`service_unavailable`) — the request itself was valid, so it is not
-        a client error.
-      operationId: uploadSignature
-      responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/UploadSignatureResponse'
-        "401":
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        "503":
-          description: >
-            Cloudinary uploads are not configured on this server (`service_unavailable`).
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
   /v1/webhooks:
     post:
       summary: Register a webhook
@@ -774,15 +565,6 @@ paths:
               schema:
                 $ref: '#/components/schemas/WebhookResponse'
 components:
-  headers:
-    RetryAfter:
-      description: >
-        Seconds to wait before retrying, as a positive integer (the remaining rate-limit
-        window). Present on every 429 `too_many_requests` response.
-      schema:
-        type: integer
-        minimum: 1
-        example: 30
   schemas:
     Envelope:
       type: object
@@ -1044,87 +826,15 @@ components:
               type: string
             active:
               type: boolean
-    UploadSignatureResponse:
-      type: object
-      required:
-        - statusCode
-        - message
-        - data
-      properties:
-        statusCode:
-          type: integer
-        message:
-          type: string
-        data:
-          type: object
-          required:
-            - signature
-            - timestamp
-            - api_key
-            - cloud_name
-          properties:
-            signature:
-              type: string
-              description: Cloudinary upload signature. Never the API secret.
-            timestamp:
-              type: integer
-            api_key:
-              type: string
-            cloud_name:
-              type: string
-            folder:
-              type: string
-              nullable: true
     ErrorResponse:
       type: object
-      description: >
-        Every error response, including framework rejections, unknown routes and the body-size
-        limit. Branch on `code` (stable, never renamed or reused); `message` is for humans.
-        A `too_many_requests` (429) response also carries a `Retry-After` header with the
-        remaining window in whole seconds.
       required:
         - statusCode
-        - code
         - message
         - data
       properties:
         statusCode:
           type: integer
-        code:
-          type: string
-          description: Stable machine-readable error code. See `x-error-codes` for meanings.
-          enum:
-            - bad_request
-            - stale_sequence
-            - unauthorized
-            - forbidden
-            - not_found
-            - method_not_allowed
-            - already_exists
-            - conflict
-            - gone
-            - payload_too_large
-            - unsupported_media_type
-            - too_many_requests
-            - internal_error
-            - service_unavailable
-            - upstream_timeout
-          x-error-codes:
-            bad_request: { status: 400, meaning: The request was malformed or failed validation. }
-            stale_sequence: { status: 400, meaning: "The transaction's sequence number is stale; refresh signing info and rebuild." }
-            unauthorized: { status: 401, meaning: "Missing, invalid or revoked credentials." }
-            forbidden: { status: 403, meaning: "Authenticated, but the server refuses this action for this resource." }
-            not_found: { status: 404, meaning: "The resource or route does not exist, or is not visible to this caller." }
-            method_not_allowed: { status: 405, meaning: The route exists but not for this HTTP method. }
-            already_exists: { status: 409, meaning: A resource with this identity already exists (duplicate). }
-            conflict: { status: 409, meaning: "The resource's current state does not allow this change." }
-            gone: { status: 410, meaning: The endpoint or resource has been permanently removed or closed. }
-            payload_too_large: { status: 413, meaning: The request body exceeds the 64 KiB limit. }
-            unsupported_media_type: { status: 415, meaning: The request body has an unsupported Content-Type. }
-            too_many_requests: { status: 429, meaning: "A rate limit or budget would be exceeded. The response carries a Retry-After header with the remaining window in seconds." }
-            internal_error: { status: 500, meaning: "An internal error occurred; details are logged, never returned." }
-            service_unavailable: { status: 503, meaning: "A server-side capability is not configured or temporarily unavailable; the request itself was valid." }
-            upstream_timeout: { status: 504, meaning: "An upstream dependency (e.g. Horizon) did not answer in time." }
         message:
           type: string
         # Errors use the same {statusCode, message, data} envelope as success responses;
@@ -1149,7 +859,6 @@ components:
             - slug
             - name
             - active
-            - status
             - collected_usdc_stroops
             - created_at
             - url
@@ -1176,18 +885,6 @@ components:
               description: Null means flexible — the payer chooses the amount.
             active:
               type: boolean
-            status:
-              type: string
-              enum: [active, inactive, expired, cancelled]
-              description: Expired and cancelled are terminal and win over `active`.
-            expires_at:
-              type: string
-              format: date-time
-              nullable: true
-            cancelled_at:
-              type: string
-              format: date-time
-              nullable: true
             collected_usdc_stroops:
               type: integer
             created_at:
@@ -1221,7 +918,6 @@ components:
                   - slug
                   - name
                   - active
-                  - status
                   - collected_usdc_stroops
                   - created_at
                   - url
@@ -1247,17 +943,6 @@ components:
                     nullable: true
                   active:
                     type: boolean
-                  status:
-                    type: string
-                    enum: [active, inactive, expired, cancelled]
-                  expires_at:
-                    type: string
-                    format: date-time
-                    nullable: true
-                  cancelled_at:
-                    type: string
-                    format: date-time
-                    nullable: true
                   collected_usdc_stroops:
                     type: integer
                   created_at:
@@ -1308,7 +993,7 @@ components:
                     type: integer
                   status:
                     type: string
-                    enum: [pending, confirmed, expired, underpaid, overpaid, cancelled]
+                    enum: [pending, confirmed]
                   transaction_id:
                     type: string
                     format: uuid
@@ -1335,7 +1020,6 @@ components:
           type: object
           required:
             - name
-            - status
             - deposit_address
             - asset_code
           properties:
@@ -1353,18 +1037,8 @@ components:
             amount_usdc_stroops:
               type: integer
               nullable: true
-            status:
-              type: string
-              enum: [active, expired, cancelled]
-              description: Paused links answer 404 instead.
-            expires_at:
-              type: string
-              format: date-time
-              nullable: true
             deposit_address:
               type: string
-              nullable: true
-              description: Null once the link is expired or cancelled.
             asset_code:
               type: string
     PaymentIntentResponse:
@@ -1410,8 +1084,7 @@ components:
           properties:
             status:
               type: string
-              enum: [pending, confirmed, expired, underpaid, overpaid, cancelled]
-              description: A pending payment on an expired or cancelled link reports that link state.
+              enum: [pending, confirmed]
             transaction_id:
               type: string
               format: uuid
@@ -1470,51 +1143,3 @@ components:
               type: string
               nullable: true
               description: Human-readable reason when status is "failed".
-    SponsorValidateResponse:
-      type: object
-      required:
-        - statusCode
-        - message
-        - data
-      properties:
-        statusCode:
-          type: integer
-        message:
-          type: string
-        data:
-          type: object
-          required:
-            - verdict
-          properties:
-            verdict:
-              type: string
-              enum: [accepted, rejected]
-            reason:
-              type: string
-              nullable: true
-            rejection_status:
-              type: integer
-              nullable: true
-            rejection_code:
-              type: string
-              nullable: true
-              description: The `ErrorResponse.code` the real endpoint would answer with.
-            projected_fee_stroops:
-              type: integer
-              nullable: true
-            inner_tx_hash:
-              type: string
-              nullable: true
-            budget_remaining_stroops:
-              type: integer
-              nullable: true
-              description: Null when the daily budget is unlimited or the verdict is rejected.
-    WithdrawEstimateResponse:
-      type: object
-      required:
-        - statusCode
-        - message
-        - data
-      properties:
-        statusCode:
-          type:

@@ -41,7 +41,7 @@ pub enum StoreError {
     #[error("memo id must be nonnegative")]
     InvalidMemoId,
 
-    /// The wallet is archived: reads still work, mutations are rejected.
+    /// The wallet has been archived and no longer accepts write operations.
     #[error("wallet is archived")]
     WalletArchived,
 

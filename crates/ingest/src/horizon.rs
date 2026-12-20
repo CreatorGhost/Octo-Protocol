@@ -226,6 +226,7 @@ impl HorizonPayments {
         match &result {
             Ok(_) => span.record("outcome", "success"),
             Err(ResilienceError::Circuit) => span.record("outcome", "circuit_open"),
+            Err(ResilienceError::Cancelled) => span.record("outcome", "cancelled"),
             Err(ResilienceError::Exhausted(IngestFetchError::Decode)) => {
                 span.record("outcome", "decode_error")
             }
@@ -457,6 +458,7 @@ fn parse_sse_data(data: &str) -> Result<Option<PaymentRecord>, HorizonError> {
 fn map_resilience(e: ResilienceError<IngestFetchError>) -> HorizonError {
     match e {
         ResilienceError::Circuit => HorizonError::CircuitOpen,
+        ResilienceError::Cancelled => HorizonError::Request,
         ResilienceError::Exhausted(IngestFetchError::Decode) => HorizonError::Decode,
         ResilienceError::Exhausted(_) => HorizonError::Request,
     }
@@ -523,7 +525,10 @@ mod tests {
                 _id: &tracing::span::Id,
                 _ctx: tracing_subscriber::layer::Context<'_, S>,
             ) {
-                self.0.lock().unwrap().push(attrs.metadata().name().to_string());
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(attrs.metadata().name().to_string());
             }
         }
 
@@ -531,7 +536,9 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let client = HorizonPayments::new("http://127.0.0.1:1");
-        let _ = client.payments_after("GABCDEFGHIJKLMNOPQRSTUVWXYZ", None, 10).await;
+        let _ = client
+            .payments_after("GABCDEFGHIJKLMNOPQRSTUVWXYZ", None, 10)
+            .await;
 
         let spans = recorded_spans.lock().unwrap().clone();
         assert!(spans.contains(&"horizon_payments_after".to_string()));

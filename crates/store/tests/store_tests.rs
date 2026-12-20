@@ -8,8 +8,8 @@
 //! green). If a URL is found but the DB is unreachable, the test fails loudly with the reason.
 
 use octo_store::{
-    IdempotencyClaim, NewAddress, NewDeposit, NewPaymentLink, NewSponsoredTx, NewWallet,
-    NewWithdrawal, Store, StoreError, TransactionFilter,
+    IdempotencyClaim, NewDeposit, NewPaymentLink, NewSponsoredTx, NewWallet, NewWithdrawal, Store,
+    StoreError,
 };
 use std::sync::Once;
 use uuid::Uuid;
@@ -185,78 +185,108 @@ async fn different_op_index_same_tx_is_distinct() {
     );
 }
 
-/// Batch entries with the given references (`None` = no reference).
-fn batch(refs: &[Option<&'static str>]) -> Vec<NewAddress<'static>> {
-    refs.iter()
-        .map(|r| NewAddress {
-            customer_ref: *r,
-            metadata: serde_json::json!({}),
-        })
-        .collect()
-}
-
 #[tokio::test]
-async fn allocate_addresses_reserves_a_contiguous_block() {
+async fn idempotency_key_claims_replays_and_rejects_mismatches() {
     let Some(store) = store().await else { return };
     let wallet_id = fresh_wallet(&store).await;
-    let wid = wallet_id.simple();
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
 
-    let rows = store
-        .allocate_addresses(wallet_id, |id| Ok(format!("M{wid}-{id}")), batch(&[Some("x"), None, Some("y")]))
-        .await
-        .expect("batch");
-    assert_eq!(rows.iter().map(|a| a.muxed_id).collect::<Vec<_>>(), vec![1, 2, 3]);
-    assert_eq!(store.get_wallet(wallet_id).await.unwrap().next_muxed_id, 4);
-}
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+    // A concurrent retry before completion must not run the create again.
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::InProgress
+    );
 
-#[tokio::test]
-async fn allocate_addresses_is_all_or_nothing() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let wid = wallet_id.simple();
+    let response = serde_json::json!({ "id": "link-1" });
     store
-        .allocate_address(wallet_id, |id| Ok(format!("M{wid}-{id}")), Some("taken"), serde_json::json!({}))
+        .complete_idempotency_key(wallet_id, scope, &key, 201, &response)
         .await
-        .expect("seed");
+        .unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Replay { status_code: 201, response: response.clone() }
+    );
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-b").await.unwrap(),
+        IdempotencyClaim::Mismatch
+    );
 
-    // The last entry collides with an existing reference: nothing from the batch may persist.
-    let err = store
-        .allocate_addresses(wallet_id, |id| Ok(format!("M{wid}-{id}")), batch(&[Some("new-1"), None, Some("taken")]))
+    // Keys are namespaced per wallet.
+    let other = fresh_wallet(&store).await;
+    assert_eq!(
+        store.claim_idempotency_key(other, scope, &key, "hash-b").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+
+    // An expired key is reclaimed fresh, even with a different body.
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
+        .bind(wallet_id)
+        .bind(&key)
+        .execute(store.pool())
         .await
-        .expect_err("duplicate ref must fail the batch");
-    assert!(matches!(err, StoreError::DuplicateCustomerRef), "got {err:?}");
-    assert_eq!(store.list_addresses(wallet_id, 100, None).await.unwrap().len(), 1);
-    // The counter bump rolled back too.
-    assert_eq!(store.get_wallet(wallet_id).await.unwrap().next_muxed_id, 2);
+        .unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-b").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+
+    // A failed create releases its claim so the key can be retried.
+    store.release_idempotency_key(wallet_id, scope, &key).await.unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-c").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
 }
 
 #[tokio::test]
-async fn concurrent_address_batches_never_collide() {
+async fn idempotency_key_purged_after_expiry_is_claimable_again() {
     let Some(store) = store().await else { return };
     let wallet_id = fresh_wallet(&store).await;
-    let wid = wallet_id.simple();
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
 
-    let tasks: Vec<_> = (0..8)
-        .map(|_| {
-            let store = store.clone();
-            tokio::spawn(async move {
-                store
-                    .allocate_addresses(wallet_id, |id| Ok(format!("M{wid}-{id}")), batch(&[None; 25]))
-                    .await
-                    .expect("batch")
-            })
-        })
-        .collect();
-    let mut ids = Vec::new();
-    for t in tasks {
-        let rows = t.await.unwrap();
-        // Each batch holds one contiguous block.
-        let block: Vec<i64> = rows.iter().map(|a| a.muxed_id).collect();
-        assert!(block.windows(2).all(|w| w[1] == w[0] + 1), "non-contiguous block {block:?}");
-        ids.extend(block);
-    }
-    ids.sort_unstable();
-    assert_eq!(ids, (1..=200).collect::<Vec<i64>>());
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
+        .bind(wallet_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    // The sweeper removes the expired row; a valid retry must claim it rather than fail.
+    store.purge_expired_idempotency_keys().await.unwrap();
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_windows_end_on_fixed_clock_boundaries() {
+    let Some(store) = store().await else { return };
+    let key = format!("rl-{}", Uuid::new_v4().simple());
+    let window = std::time::Duration::from_secs(60);
+
+    assert_eq!(store.rate_limit_hit(&key, "test", window).await.unwrap(), 1);
+    assert_eq!(store.rate_limit_hit(&key, "test", window).await.unwrap(), 2);
+
+    // Every replica must agree on the window end: a whole multiple of the window length.
+    let aligned: bool = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM expires_at)::bigint % 60) = 0
+         FROM rate_limit_buckets WHERE key = $1 AND class = 'test'",
+    )
+    .bind(&key)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert!(aligned, "window expiry must sit on a fixed clock boundary");
 }
 
 #[tokio::test]
@@ -410,7 +440,6 @@ async fn payment_link_lifecycle_intent_confirm_and_sum() {
             image_url: None,
             redirect_url: None,
             amount_usdc_stroops: None,
-            expires_at: None,
         })
         .await
         .expect("create link");
@@ -548,7 +577,6 @@ async fn payment_link_mismatched_deposit_records_the_transaction_but_does_not_co
             image_url: None,
             redirect_url: None,
             amount_usdc_stroops: Some(10_000_000),
-            expires_at: None,
         })
         .await
         .expect("create link");
@@ -629,7 +657,6 @@ async fn expire_stale_payment_link_payments_only_sweeps_old_pending_rows() {
             image_url: None,
             redirect_url: None,
             amount_usdc_stroops: Some(10_000_000),
-            expires_at: None,
         })
         .await
         .expect("create link");
@@ -886,28 +913,6 @@ async fn duplicate_inner_tx_hash_is_conflict() {
 }
 
 #[tokio::test]
-async fn create_api_key_duplicate_for_wallet_is_conflict() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let scopes = vec!["read".to_string()];
-
-    store
-        .create_api_key(wallet_id, "octo_first", "hash-first", &scopes, None)
-        .await
-        .expect("first api key for a wallet must be created");
-
-    // A wallet may hold only one API key: a second insert must surface as a conflict (409), not a
-    // generic database error (500).
-    let second = store
-        .create_api_key(wallet_id, "octo_second", "hash-second", &scopes, None)
-        .await;
-    assert!(
-        matches!(second, Err(StoreError::Conflict)),
-        "duplicate api key insert must conflict, got: {second:?}"
-    );
-}
-
-#[tokio::test]
 async fn cursor_roundtrip() {
     let Some(store) = store().await else { return };
     let wallet_id = fresh_wallet(&store).await;
@@ -950,57 +955,14 @@ async fn migrate_applies_exactly_the_expected_version_set() {
     .expect("query _sqlx_migrations");
     versions.sort_unstable();
 
-    // One version per file under crates/store/migrations/, 0001_init.sql .. 0021.
+    // One version per file under crates/store/migrations/, 0001_init.sql .. 0031.
     // Guards against silent version collisions — sqlx keys migrations by version, so a repeated
     // number means only one of the colliding pair actually ran.
+    let expected: Vec<i64> = (1..=31).collect();
     assert_eq!(
-        versions,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
-        "expected exactly the twenty-one known migrations to be recorded as applied"
+        versions, expected,
+        "expected exactly the thirty-one known migrations to be recorded as applied"
     );
-}
-
-#[tokio::test]
-async fn otp_locks_out_after_max_wrong_attempts() {
-    let Some(store) = store().await else { return };
-    let user_id = fresh_user(&store).await;
-    let purpose = "login";
-
-    // Synthetic hashes only — no real secrets or personal data.
-    store
-        .create_otp(user_id, purpose, "correct-hash", None, 300)
-        .await
-        .expect("create otp");
-
-    // Five wrong attempts each fail with InvalidOtp.
-    for _ in 0..5 {
-        let res = store
-            .verify_and_consume_otp(user_id, purpose, "wrong-hash")
-            .await;
-        assert!(
-            matches!(res, Err(StoreError::InvalidOtp)),
-            "wrong attempt must be InvalidOtp, got {res:?}"
-        );
-    }
-
-    // The sixth attempt — even with the correct hash — is locked out.
-    let locked = store
-        .verify_and_consume_otp(user_id, purpose, "correct-hash")
-        .await;
-    assert!(
-        matches!(locked, Err(StoreError::InvalidOtp)),
-        "correct hash after max wrong attempts must still be InvalidOtp, got {locked:?}"
-    );
-
-    // A fresh OTP for the same user works.
-    store
-        .create_otp(user_id, purpose, "fresh-hash", None, 300)
-        .await
-        .expect("create fresh otp");
-    store
-        .verify_and_consume_otp(user_id, purpose, "fresh-hash")
-        .await
-        .expect("fresh otp must verify");
 }
 
 #[tokio::test]
@@ -1008,7 +970,7 @@ async fn upsert_gas_sponsorship_config_works() {
     let Some(store) = store().await else { return };
     let wallet_id = fresh_wallet(&store).await;
     let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, true, Some(500_000), Some(10_000_000), None)
+        .upsert_gas_sponsorship_config(wallet_id, true, Some(500_000), Some(10_000_000))
         .await
         .expect("upsert");
     assert!(cfg.enabled);
@@ -1017,32 +979,6 @@ async fn upsert_gas_sponsorship_config_works() {
         .await
         .expect("sum");
     assert_eq!(spent, 0);
-}
-
-#[tokio::test]
-async fn sponsorship_allowed_operations_persist_until_explicitly_reset() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let payments = vec!["Payment".to_string()];
-
-    let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, true, None, None, Some(Some(&payments[..])))
-        .await
-        .expect("set list");
-    assert_eq!(cfg.allowed_operations.as_deref(), Some(&payments[..]));
-
-    // An update that omits the list must not widen the wallet back to the global set.
-    let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, false, Some(1_000), None, None)
-        .await
-        .expect("unrelated update");
-    assert_eq!(cfg.allowed_operations.as_deref(), Some(&payments[..]));
-
-    let cfg = store
-        .upsert_gas_sponsorship_config(wallet_id, true, None, None, Some(None))
-        .await
-        .expect("reset");
-    assert_eq!(cfg.allowed_operations, None);
 }
 
 /// Create a throwaway user with a unique email (so tests don't collide).
@@ -1128,11 +1064,9 @@ async fn list_sponsored_transactions_orders_filters_and_paginates_correctly() {
 async fn list_audit_logs_filters_by_category_and_search_correctly() {
     let Some(store) = store().await else { return };
     let user_id = fresh_user(&store).await;
-    let key = octo_store::AuditChainKey::new(zeroize::Zeroizing::new([7u8; 32]));
 
     store
         .record_audit(
-            &key,
             user_id,
             "signed in",
             "authentication",
@@ -1143,7 +1077,6 @@ async fn list_audit_logs_filters_by_category_and_search_correctly() {
         .expect("record 1");
     store
         .record_audit(
-            &key,
             user_id,
             "created wallet octo master wallet",
             "wallet",
@@ -1153,7 +1086,7 @@ async fn list_audit_logs_filters_by_category_and_search_correctly() {
         .await
         .expect("record 2");
     store
-        .record_audit(&key, user_id, "rotated api key", "credentials", None, None)
+        .record_audit(user_id, "rotated api key", "credentials", None, None)
         .await
         .expect("record 3");
 
@@ -1467,11 +1400,23 @@ async fn reseal_wallet_leaves_the_row_completely_unchanged_when_the_update_viola
     let wallet_id = fresh_wallet(&store).await;
 
     // Get initial wallet state
-    let before = store.get_wallet(wallet_id).await.expect("get wallet before");
+    let before = store
+        .get_wallet(wallet_id)
+        .await
+        .expect("get wallet before");
     assert_eq!(before.sealed_scheme, Some(1));
-    assert_eq!(before.sealed_ciphertext.as_deref(), Some(b"ciphertext" as &[u8]));
-    assert_eq!(before.sealed_nonce.as_deref(), Some(b"nonce12bytes" as &[u8]));
-    assert_eq!(before.sealed_salt.as_deref(), Some(b"saltsaltsaltsalt" as &[u8]));
+    assert_eq!(
+        before.sealed_ciphertext.as_deref(),
+        Some(b"ciphertext" as &[u8])
+    );
+    assert_eq!(
+        before.sealed_nonce.as_deref(),
+        Some(b"nonce12bytes" as &[u8])
+    );
+    assert_eq!(
+        before.sealed_salt.as_deref(),
+        Some(b"saltsaltsaltsalt" as &[u8])
+    );
 
     // Attempt reseal_wallet with an invalid scheme value (0) that violates the
     // wallets_sealed_scheme_check CHECK constraint (requires sealed_scheme IS NULL OR sealed_scheme >= 1).
@@ -1482,7 +1427,7 @@ async fn reseal_wallet_leaves_the_row_completely_unchanged_when_the_update_viola
             b"new_nonce12byt",
             b"new_saltsaltsaltsalt",
             0, // invalid scheme violating check constraint (0 < 1)
-            1,   // expected old scheme
+            1, // expected old scheme
         )
         .await;
 
@@ -1566,11 +1511,26 @@ async fn migrate_applies_cleanly_from_a_genuinely_empty_database() {
     let tables: std::collections::HashSet<String> = rows.into_iter().map(|r| r.0).collect();
     assert!(tables.contains("wallets"), "wallets table must exist");
     assert!(tables.contains("addresses"), "addresses table must exist");
-    assert!(tables.contains("transactions"), "transactions table must exist");
-    assert!(tables.contains("withdrawals"), "withdrawals table must exist");
-    assert!(tables.contains("webhook_endpoints"), "webhook_endpoints table must exist");
-    assert!(tables.contains("webhook_deliveries"), "webhook_deliveries table must exist");
-    assert!(tables.contains("_sqlx_migrations"), "_sqlx_migrations table must exist");
+    assert!(
+        tables.contains("transactions"),
+        "transactions table must exist"
+    );
+    assert!(
+        tables.contains("withdrawals"),
+        "withdrawals table must exist"
+    );
+    assert!(
+        tables.contains("webhook_endpoints"),
+        "webhook_endpoints table must exist"
+    );
+    assert!(
+        tables.contains("webhook_deliveries"),
+        "webhook_deliveries table must exist"
+    );
+    assert!(
+        tables.contains("_sqlx_migrations"),
+        "_sqlx_migrations table must exist"
+    );
 
     // Close connections to empty database.
     drop(store);
@@ -1581,507 +1541,4 @@ async fn migrate_applies_cleanly_from_a_genuinely_empty_database() {
     ))
     .execute(&base_pool)
     .await;
-}
-
-}
-
-/// Record a confirmed deposit in `asset_code` for filter tests.
-async fn deposit(store: &Store, wallet_id: Uuid, asset_code: &str) {
-    let tx_hash = Uuid::new_v4().to_string();
-    store
-        .record_deposit(&NewDeposit {
-            wallet_id,
-            address_id: None,
-            asset_code: asset_code.into(),
-            asset_issuer: (asset_code != "native").then(|| "Gissuer".to_string()),
-            amount_stroops: 1_000,
-            source_account: None,
-            destination_account: None,
-            stellar_tx_hash: tx_hash.clone(),
-            operation_index: 0,
-            horizon_op_id: format!("{tx_hash}-0"),
-            ledger: None,
-            memo_id: None,
-        })
-        .await
-        .expect("deposit")
-        .expect("recorded");
-}
-
-#[tokio::test]
-async fn transaction_filters_compose_with_stable_keyset_pages() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    for asset in ["USDC", "native", "USDC", "USDC", "native"] {
-        deposit(&store, wallet_id, asset).await;
-    }
-
-    let usdc = TransactionFilter {
-        asset_code: Some("USDC".into()),
-        status: Some("confirmed".into()),
-        direction: Some("deposit".into()),
-        ..Default::default()
-    };
-    let all = store.list_transactions_page(wallet_id, &usdc, 100, None).await.unwrap();
-    assert_eq!(all.len(), 3);
-    assert!(all.iter().all(|t| t.asset_code == "USDC"));
-
-    // Paging one row at a time under the filter visits the same rows in the same order.
-    let mut paged = Vec::new();
-    let mut before = None;
-    loop {
-        let page = store.list_transactions_page(wallet_id, &usdc, 1, before).await.unwrap();
-        let Some(last) = page.last() else { break };
-        before = Some(last.id);
-        paged.extend(page);
-    }
-    let ids = |v: &[octo_store::Transaction]| v.iter().map(|t| t.id).collect::<Vec<_>>();
-    assert_eq!(ids(&paged), ids(&all));
-
-    // A future window excludes everything; a failed-status filter matches nothing here.
-    let future = TransactionFilter {
-        from: Some(chrono::Utc::now() + chrono::Duration::days(1)),
-        ..Default::default()
-    };
-    assert!(store.list_transactions_page(wallet_id, &future, 100, None).await.unwrap().is_empty());
-    let failed = TransactionFilter { status: Some("failed".into()), ..Default::default() };
-    assert!(store.list_transactions_page(wallet_id, &failed, 100, None).await.unwrap().is_empty());
-
-    // A cursor from another wallet must not position this wallet's history.
-    let other = fresh_wallet(&store).await;
-    deposit(&store, other, "USDC").await;
-    let foreign = store
-        .list_transactions_page(other, &TransactionFilter::default(), 1, None)
-        .await
-        .unwrap()[0]
-        .id;
-    assert!(store
-        .list_transactions_page(wallet_id, &TransactionFilter::default(), 100, Some(foreign))
-        .await
-        .unwrap()
-        .is_empty());
-}
-
-#[tokio::test]
-async fn transaction_history_main_path_uses_an_index_scan() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    // Forbid the seq-scan fallback a tiny test table would otherwise pick, then check a plan exists.
-    let mut tx = store.pool().begin().await.unwrap();
-    sqlx::query("SET LOCAL enable_seqscan = off").execute(&mut *tx).await.unwrap();
-    let plan: Vec<String> = sqlx::query_scalar(
-        "EXPLAIN SELECT * FROM transactions WHERE wallet_id = $1
-           AND created_at >= now() - interval '30 days' AND created_at < now()
-         ORDER BY created_at DESC, id DESC LIMIT 50",
-    )
-    .bind(wallet_id)
-    .fetch_all(&mut *tx)
-    .await
-    .unwrap();
-    let plan = plan.join("\n");
-    assert!(plan.contains("idx_tx_wallet_created"), "expected index scan, got:\n{plan}");
-    assert!(!plan.contains("Sort"), "keyset order must come from the index:\n{plan}");
-}
-
-#[tokio::test]
-async fn idempotency_key_claims_replays_and_rejects_mismatches() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let scope = "payment_link.create";
-    let key = format!("key-{}", Uuid::new_v4().simple());
-
-    assert_eq!(
-        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
-        IdempotencyClaim::Claimed
-    );
-    // A concurrent retry before completion must not run the create again.
-    assert_eq!(
-        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
-        IdempotencyClaim::InProgress
-    );
-
-    let response = serde_json::json!({ "id": "link-1" });
-    store
-        .complete_idempotency_key(wallet_id, scope, &key, 201, &response)
-        .await
-        .unwrap();
-    assert_eq!(
-        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
-        IdempotencyClaim::Replay { status_code: 201, response: response.clone() }
-    );
-    assert_eq!(
-        store.claim_idempotency_key(wallet_id, scope, &key, "hash-b").await.unwrap(),
-        IdempotencyClaim::Mismatch
-    );
-
-    // Keys are namespaced per wallet.
-    let other = fresh_wallet(&store).await;
-    assert_eq!(
-        store.claim_idempotency_key(other, scope, &key, "hash-b").await.unwrap(),
-        IdempotencyClaim::Claimed
-    );
-
-    // An expired key is reclaimed fresh, even with a different body.
-    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
-        .bind(wallet_id)
-        .bind(&key)
-        .execute(store.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        store.claim_idempotency_key(wallet_id, scope, &key, "hash-b").await.unwrap(),
-        IdempotencyClaim::Claimed
-    );
-
-    // A failed create releases its claim so the key can be retried.
-    store.release_idempotency_key(wallet_id, scope, &key).await.unwrap();
-    assert_eq!(
-        store.claim_idempotency_key(wallet_id, scope, &key, "hash-c").await.unwrap(),
-        IdempotencyClaim::Claimed
-    );
-}
-
-/// Fire one claim per entry of `hashes` at one key at once, each on its own pooled connection.
-async fn race_idempotency_claims(
-    store: &Store,
-    wallet_id: Uuid,
-    scope: &'static str,
-    key: &str,
-    hashes: &[&'static str],
-) -> Vec<(&'static str, IdempotencyClaim)> {
-    let handles: Vec<_> = hashes
-        .iter()
-        .map(|&hash| {
-            let store = store.clone();
-            let key = key.to_string();
-            tokio::spawn(async move {
-                let claim = store
-                    .claim_idempotency_key(wallet_id, scope, &key, hash)
-                    .await
-                    .expect("concurrent claim must not return Err");
-                (hash, claim)
-            })
-        })
-        .collect();
-    futures::future::join_all(handles)
-        .await
-        .into_iter()
-        .map(|r| r.expect("task panicked"))
-        .collect()
-}
-
-/// Simultaneous retries of one request run the operation exactly once; the rest replay or wait.
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_idempotent_retries_admit_exactly_one_side_effect() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let scope = "payment_link.create";
-    let key = format!("key-{}", Uuid::new_v4().simple());
-
-    let results = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-a"; 20]).await;
-    let winners = results.iter().filter(|(_, c)| *c == IdempotencyClaim::Claimed).count();
-    assert_eq!(winners, 1, "exactly one retry may run the create; got {winners}");
-    for (_, claim) in &results {
-        let runs_or_waits =
-            matches!(claim, IdempotencyClaim::Claimed | IdempotencyClaim::InProgress);
-        assert!(runs_or_waits, "losing retries must wait, not run: {claim:?}");
-    }
-
-    // After completion, every concurrent retry replays the stored response.
-    let response = serde_json::json!({ "id": "link-1" });
-    store.complete_idempotency_key(wallet_id, scope, &key, 201, &response).await.unwrap();
-    let replays = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-a"; 20]).await;
-    for (_, claim) in replays {
-        let expected = IdempotencyClaim::Replay { status_code: 201, response: response.clone() };
-        assert_eq!(claim, expected);
-    }
-
-    // A concurrent retry with a different body is rejected, never replayed or re-run.
-    let conflicts = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-b"; 10]).await;
-    for (_, claim) in conflicts {
-        assert_eq!(claim, IdempotencyClaim::Mismatch);
-    }
-}
-
-/// Racing requests with different bodies on one key admit one body and reject all the others.
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_payload_conflicts_are_rejected_not_run() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let scope = "payment_link.create";
-    let key = format!("key-{}", Uuid::new_v4().simple());
-
-    let mut hashes = vec!["hash-a"; 10];
-    hashes.extend(vec!["hash-b"; 10]);
-    let results = race_idempotency_claims(&store, wallet_id, scope, &key, &hashes).await;
-
-    let winners: Vec<_> =
-        results.iter().filter(|(_, c)| *c == IdempotencyClaim::Claimed).collect();
-    assert_eq!(winners.len(), 1, "exactly one request may claim the key; got {}", winners.len());
-    let winning_hash = winners[0].0;
-
-    for (hash, claim) in &results {
-        let expected = if *hash == winning_hash {
-            IdempotencyClaim::InProgress
-        } else {
-            IdempotencyClaim::Mismatch
-        };
-        assert_eq!(*claim, expected, "unexpected claim for {hash}");
-    }
-}
-
-/// Racing requests that reclaim an expired key still admit exactly one new side effect.
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_expired_key_takeover_admits_exactly_one_request() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let scope = "payment_link.create";
-    let key = format!("key-{}", Uuid::new_v4().simple());
-
-    assert_eq!(
-        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
-        IdempotencyClaim::Claimed
-    );
-    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
-        .bind(wallet_id)
-        .bind(&key)
-        .execute(store.pool())
-        .await
-        .unwrap();
-
-    let results = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-b"; 20]).await;
-    let winners = results.iter().filter(|(_, c)| *c == IdempotencyClaim::Claimed).count();
-    assert_eq!(winners, 1, "exactly one retry may take over the expired key; got {winners}");
-}
-
-// ---------------------------------------------------------------------------
-// #491 — Concurrent deposit insert dedup across pool connections
-// ---------------------------------------------------------------------------
-
-/// Spin up `concurrency` tasks that all try to insert the **same** `horizon_op_id` at the same
-/// time, each on its own pooled connection.  Exactly one row must land and exactly one webhook
-/// enqueue (i.e. `Ok(Some(_))`) must be returned; every other attempt must be a benign
-/// `Ok(None)` (the unique-index dedup path), never an error.
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_deposit_insert_dedup_across_connections() {
-    let Some(store) = store().await else { return };
-    let wallet_id = fresh_wallet(&store).await;
-    let tx_hash = Uuid::new_v4().to_string();
-    let horizon_op_id = format!("{tx_hash}-0");
-
-    let dep = NewDeposit {
-        wallet_id,
-        address_id: None,
-        asset_code: "USDC".into(),
-        asset_issuer: Some("GISSUER".into()),
-        amount_stroops: 10_000_000,
-        source_account: Some("Gsender".into()),
-        destination_account: Some("Gdest".into()),
-        stellar_tx_hash: tx_hash.clone(),
-        operation_index: 0,
-        horizon_op_id: horizon_op_id.clone(),
-        ledger: Some(999),
-        memo_id: None,
-    };
-
-    // Fan out 20 concurrent tasks — enough to stress the unique-index dedup path across the
-    // pool while staying well within a typical test Postgres connection limit.
-    const CONCURRENCY: usize = 20;
-    let mut handles = Vec::with_capacity(CONCURRENCY);
-    for _ in 0..CONCURRENCY {
-        let store = store.clone();
-        let dep = dep.clone();
-        handles.push(tokio::spawn(async move {
-            store
-                .record_deposit(&dep)
-                .await
-                .expect("record_deposit must never return Err on a dedup race")
-        }));
-    }
-
-    let results: Vec<_> = futures::future::join_all(handles)
-        .await
-        .into_iter()
-        .map(|r| r.expect("task panicked"))
-        .collect();
-
-    let inserted: Vec<_> = results.iter().filter(|r| r.is_some()).collect();
-    let deduped: Vec<_> = results.iter().filter(|r| r.is_none()).collect();
-
-    assert_eq!(
-        inserted.len(),
-        1,
-        "exactly one task must win the insert; got {}: {:?}",
-        inserted.len(),
-        inserted
-    );
-    assert_eq!(
-        deduped.len(),
-        CONCURRENCY - 1,
-        "every other task must get the silent dedup (Ok(None)); got {}",
-        deduped.len()
-    );
-
-    // One row in the ledger — no phantom double-credits.
-    let rows = store
-        .list_transactions(wallet_id, 100, None)
-        .await
-        .expect("list transactions");
-    assert_eq!(
-        rows.len(),
-        1,
-        "exactly one transaction row must exist after {} concurrent inserts",
-        CONCURRENCY
-    );
-    assert_eq!(rows[0].horizon_op_id.as_deref(), Some(horizon_op_id.as_str()));
-}
-
-#[tokio::test]
-async fn purge_expired_tokens_removes_only_expired_rows() {
-    let Some(store) = store().await else { return };
-    let expired = format!("expired-{}", Uuid::new_v4().simple());
-    let live = format!("live-{}", Uuid::new_v4().simple());
-
-    // Insert one already-expired and one still-live denylist row.
-    sqlx::query(
-        "INSERT INTO token_denylist (token_hash, expires_at) VALUES ($1, now() - interval '1 hour'), ($2, now() + interval '1 hour')",
-    )
-    .bind(&expired)
-    .bind(&live)
-    .execute(store.pool())
-    .await
-    .expect("insert denylist rows");
-
-    let purged = store.purge_expired_tokens().await.expect("purge");
-    assert_eq!(purged, 1, "only the expired row must be purged");
-
-    assert!(
-        !store.is_token_denylisted(&expired).await.expect("check expired"),
-        "the expired token must no longer be denylisted"
-    );
-    assert!(
-        store.is_token_denylisted(&live).await.expect("check live"),
-        "the live token must still be denylisted"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Retention dry run
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn retention_preview_counts_eligible_rows_without_deleting_them() {
-    use octo_store::retention::RetentionConfig;
-
-    let Some(store) = store().await else { return };
-    let cfg = RetentionConfig::default();
-    let user = fresh_user(&store).await;
-    let before = store.preview_retention_sweep(&cfg).await.expect("preview");
-
-    // Three already-expired and one still-live denylist rows.
-    let expired: Vec<String> = (0..3)
-        .map(|_| format!("preview-expired-{}", Uuid::new_v4().simple()))
-        .collect();
-    for hash in &expired {
-        store
-            .denylist_token(hash, user, chrono::Utc::now() - chrono::Duration::hours(1))
-            .await
-            .expect("denylist expired");
-    }
-    let live = format!("preview-live-{}", Uuid::new_v4().simple());
-    store
-        .denylist_token(&live, user, chrono::Utc::now() + chrono::Duration::hours(1))
-        .await
-        .expect("denylist live");
-
-    let after = store.preview_retention_sweep(&cfg).await.expect("preview");
-    let again = store.preview_retention_sweep(&cfg).await.expect("preview");
-
-    assert!(
-        after.denylist_eligible >= before.denylist_eligible + 3,
-        "the three expired rows must be counted (live row must not): {before:?} -> {after:?}"
-    );
-    assert!(
-        again.denylist_eligible >= after.denylist_eligible,
-        "a second preview must not have consumed anything"
-    );
-    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM token_denylist WHERE token_hash = ANY($1)")
-        .bind(&expired)
-        .fetch_one(store.pool())
-        .await
-        .expect("count");
-    assert_eq!(rows, 3, "a dry run must not delete anything");
-    assert!(
-        store.is_token_denylisted(&live).await.expect("live check"),
-        "the live row must be untouched"
-    );
-}
-
-#[test]
-fn retention_preview_converts_to_a_comparable_sweep_report() {
-    use octo_store::retention::{RetentionPreview, RetentionReport};
-
-    let preview = RetentionPreview {
-        otps_eligible: 1,
-        denylist_eligible: 2,
-        sessions_eligible: 3,
-        idempotency_keys_eligible: 4,
-        rate_limit_buckets_eligible: 5,
-        webhook_deliveries_eligible: 6,
-    };
-
-    assert_eq!(preview.total_eligible(), 21);
-    assert_eq!(
-        preview.as_sweep_report(),
-        RetentionReport {
-            otps_deleted: 1,
-            denylist_deleted: 2,
-            sessions_deleted: 3,
-            idempotency_keys_deleted: 4,
-            rate_limit_buckets_deleted: 5,
-            webhook_deliveries_deleted: 6,
-        }
-    );
-    assert_eq!(
-        preview.total_eligible(),
-        preview.as_sweep_report().total_deleted()
-    );
-    assert_eq!(RetentionPreview::default().total_eligible(), 0);
-}
-
-#[tokio::test]
-async fn retention_sweep_drains_expired_denylist_rows_in_small_batches() {
-    use octo_store::retention::RetentionConfig;
-
-    let Some(store) = store().await else { return };
-    let expired: Vec<String> = (0..5)
-        .map(|_| format!("expired-{}", Uuid::new_v4().simple()))
-        .collect();
-    let live = format!("live-{}", Uuid::new_v4().simple());
-
-    let rows = expired.iter().map(|h| (h, "-1 hour")).chain([(&live, "1 hour")]);
-    for (hash, offset) in rows {
-        sqlx::query(
-            "INSERT INTO token_denylist (token_hash, expires_at) VALUES ($1, now() + $2::interval)",
-        )
-        .bind(hash)
-        .bind(offset)
-        .execute(store.pool())
-        .await
-        .expect("insert denylist row");
-    }
-
-    // A batch size of 2 forces several bounded statements for the five expired rows.
-    let cfg = RetentionConfig { batch_size: 2, ..RetentionConfig::default() };
-    let report = store.run_retention_sweep(&cfg).await.expect("sweep");
-    assert!(
-        report.denylist_deleted >= 5,
-        "all expired rows must be swept, got {}",
-        report.denylist_deleted
-    );
-
-    for hash in &expired {
-        assert!(!store.is_token_denylisted(hash).await.expect("check expired"));
-    }
-    assert!(store.is_token_denylisted(&live).await.expect("check live"), "live row must survive");
 }

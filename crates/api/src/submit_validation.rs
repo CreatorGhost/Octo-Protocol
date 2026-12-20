@@ -20,6 +20,12 @@ const ALLOWED_OP_TYPES: &[&str] = &[
     "ChangeTrust",
 ];
 
+/// Longest accepted base64 `transaction_xdr`, checked before decoding so oversized input is cheap to reject.
+pub const MAX_SIGNED_XDR_BASE64_LEN: usize = 8 * 1024;
+
+/// Most operations a client-signed submission may carry (the network allows 100; we accept fewer).
+pub const MAX_OPERATIONS_PER_TX: usize = 10;
+
 /// A recordable summary of the first Payment operation (used for the history row). `None` when
 /// the transaction contains no Payment (e.g. a trustline-only tx).
 #[derive(Debug)]
@@ -39,6 +45,20 @@ pub fn validate_signed_xdr(
     signed_xdr: &str,
     wallet_account_g: &str,
 ) -> Result<Option<PaymentSummary>, ApiError> {
+    validate_signed_xdr_at(signed_xdr, wallet_account_g, chrono::Utc::now().timestamp())
+}
+
+/// [`validate_signed_xdr`] with an explicit clock (unix seconds), so time bounds are testable.
+pub fn validate_signed_xdr_at(
+    signed_xdr: &str,
+    wallet_account_g: &str,
+    now: i64,
+) -> Result<Option<PaymentSummary>, ApiError> {
+    if signed_xdr.len() > MAX_SIGNED_XDR_BASE64_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "transaction_xdr exceeds the {MAX_SIGNED_XDR_BASE64_LEN}-byte limit"
+        )));
+    }
     let env = TransactionEnvelope::from_xdr_base64(signed_xdr)
         .map_err(|_| ApiError::BadRequest("transaction_xdr is not valid base64 XDR".into()))?;
 
@@ -65,7 +85,13 @@ pub fn validate_signed_xdr(
         ));
     }
 
-    let max_time = tx_max_time(&v1.tx.cond);
+    if v1.tx.operations.len() > MAX_OPERATIONS_PER_TX {
+        return Err(ApiError::BadRequest(format!(
+            "transaction has more than {MAX_OPERATIONS_PER_TX} operations"
+        )));
+    }
+
+    let max_time = check_time_bounds(&v1.tx.cond, now)?;
     let mut summary: Option<PaymentSummary> = None;
     for op in v1.tx.operations.iter() {
         // Per-operation source overrides could spend from another account Octo has no business
@@ -107,18 +133,44 @@ pub fn validate_signed_xdr(
     Ok(summary)
 }
 
-/// The transaction's `max_time` in unix seconds; `None` when there is no (or an infinite) bound.
-fn tx_max_time(cond: &Preconditions) -> Option<i64> {
+/// Longest validity window accepted for a client-signed transaction, in seconds past `now`.
+const MAX_VALIDITY_SECONDS: i64 = 86_400;
+
+/// Require finite, non-empty, unexpired bounds and return the `max_time` (unix seconds).
+///
+/// Unbounded transactions never expire, and expired or inverted bounds can never apply, so all
+/// are refused before anything is signed or sent to Horizon.
+fn check_time_bounds(cond: &Preconditions, now: i64) -> Result<Option<i64>, ApiError> {
     let bounds = match cond {
-        Preconditions::None => return None,
+        Preconditions::None => None,
         Preconditions::Time(tb) => Some(tb),
         Preconditions::V2(v2) => v2.time_bounds.as_ref(),
-    }?;
-    // On the wire 0 means "no upper bound".
-    match bounds.max_time.0 {
-        0 => None,
-        t => i64::try_from(t).ok(),
     }
+    .ok_or_else(|| ApiError::BadRequest("transaction must carry time bounds".into()))?;
+
+    let malformed = || ApiError::BadRequest("transaction time bounds are malformed".into());
+    let min = i64::try_from(bounds.min_time.0).map_err(|_| malformed())?;
+    let max = i64::try_from(bounds.max_time.0).map_err(|_| malformed())?;
+    // On the wire 0 means "no upper bound".
+    if max == 0 {
+        return Err(ApiError::BadRequest(
+            "transaction must have a finite max_time".into(),
+        ));
+    }
+    if max <= min {
+        return Err(malformed());
+    }
+    if max <= now {
+        return Err(ApiError::BadRequest(
+            "transaction time bounds have expired".into(),
+        ));
+    }
+    if max - now > MAX_VALIDITY_SECONDS {
+        return Err(ApiError::BadRequest(
+            "transaction max_time is too far in the future".into(),
+        ));
+    }
+    Ok(Some(max))
 }
 
 /// True when `source` is the same underlying ed25519 account as `account_g` (muxed or not).
@@ -192,8 +244,9 @@ mod tests {
     use super::*;
     use octo_wallet_core::{import_wallet, sign_payment, PaymentRequest, StellarNetwork};
     use stellar_base::xdr::{
-        Memo, MuxedAccount, Operation, OperationBody, Preconditions, SequenceNumber, Transaction,
-        TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, XDRSerialize,
+        Memo, MuxedAccount, Operation, OperationBody, Preconditions, SequenceNumber, TimeBounds,
+        TimePoint, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope,
+        Uint256, XDRSerialize,
     };
 
     const VECTOR_MK: [u8; 32] = [7u8; 32];
@@ -204,14 +257,13 @@ mod tests {
 
     /// A valid payment XDR signed by the vector wallet (source == WALLET_ACCOUNT).
     fn signed_payment_xdr() -> String {
-        let provisioned =
-            import_wallet(
-                &VECTOR_MK,
-                StellarNetwork::Testnet,
-                VECTOR_MNEMONIC,
-                WALLET_ACCOUNT,
-            )
-            .unwrap();
+        let provisioned = import_wallet(
+            &VECTOR_MK,
+            StellarNetwork::Testnet,
+            VECTOR_MNEMONIC,
+            WALLET_ACCOUNT,
+        )
+        .unwrap();
         sign_payment(
             &VECTOR_MK,
             &provisioned.sealed,
@@ -229,7 +281,29 @@ mod tests {
         .envelope_xdr
     }
 
+    /// A valid 5-minute window from the real clock, as the signing path produces.
+    fn live_bounds() -> Preconditions {
+        let now = chrono::Utc::now().timestamp() as u64;
+        time_bounds(0, now + 300)
+    }
+
+    fn time_bounds(min: u64, max: u64) -> Preconditions {
+        Preconditions::Time(TimeBounds {
+            min_time: TimePoint(min),
+            max_time: TimePoint(max),
+        })
+    }
+
     fn envelope(ops: Vec<OperationBody>, source_g: &str, signed: bool) -> String {
+        envelope_with_cond(ops, source_g, signed, live_bounds())
+    }
+
+    fn envelope_with_cond(
+        ops: Vec<OperationBody>,
+        source_g: &str,
+        signed: bool,
+        cond: Preconditions,
+    ) -> String {
         use stellar_base::xdr::{BytesM, DecoratedSignature, Signature, SignatureHint};
         let pk = StrkeyPK::from_string(source_g).unwrap();
         let operations: Vec<Operation> = ops
@@ -243,7 +317,7 @@ mod tests {
             source_account: MuxedAccount::Ed25519(Uint256(pk.0)),
             fee: 100,
             seq_num: SequenceNumber(1),
-            cond: Preconditions::None,
+            cond,
             memo: Memo::None,
             operations: operations.try_into().unwrap(),
             ext: TransactionExt::V0,
@@ -275,6 +349,27 @@ mod tests {
         assert_eq!(s.amount_stroops, 250);
         assert_eq!(s.asset_code, "native");
         assert_eq!(s.asset_issuer, None);
+    }
+
+    #[test]
+    fn rejects_oversized_xdr_before_decoding() {
+        let xdr = "A".repeat(MAX_SIGNED_XDR_BASE64_LEN + 1);
+        let result = validate_signed_xdr(&xdr, WALLET_ACCOUNT);
+        assert!(
+            matches!(result, Err(ApiError::BadRequest(ref m)) if m.contains("byte limit")),
+            "expected size rejection, got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_too_many_operations() {
+        let ops = vec![OperationBody::Inflation; MAX_OPERATIONS_PER_TX + 1];
+        let xdr = envelope(ops, WALLET_ACCOUNT, true);
+        let result = validate_signed_xdr(&xdr, WALLET_ACCOUNT);
+        assert!(
+            matches!(result, Err(ApiError::BadRequest(ref m)) if m.contains("operations")),
+            "expected operation-count rejection, got: {result:?}"
+        );
     }
 
     #[test]
@@ -326,6 +421,76 @@ mod tests {
         );
         let summary = validate_signed_xdr(&xdr, WALLET_ACCOUNT).unwrap();
         assert!(summary.is_none(), "trustline tx has no payment summary");
+    }
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn time_bounds_table() {
+        let u = |t: i64| t as u64;
+        let cases: Vec<(&str, Preconditions, bool)> = vec![
+            ("unbounded (no preconditions)", Preconditions::None, false),
+            ("unbounded max_time of zero", time_bounds(0, 0), false),
+            (
+                "max_time equal to now is expired",
+                time_bounds(0, u(NOW)),
+                false,
+            ),
+            (
+                "max_time in the past is expired",
+                time_bounds(0, u(NOW - 60)),
+                false,
+            ),
+            (
+                "max_time before min_time is malformed",
+                time_bounds(u(NOW + 60), u(NOW + 30)),
+                false,
+            ),
+            (
+                "zero window is rejected",
+                time_bounds(u(NOW + 60), u(NOW + 60)),
+                false,
+            ),
+            (
+                "window beyond the policy maximum",
+                time_bounds(0, u(NOW + 86_401)),
+                false,
+            ),
+            ("valid window from now", time_bounds(0, u(NOW + 300)), true),
+            (
+                "future min_time with valid max is accepted",
+                time_bounds(u(NOW + 60), u(NOW + 360)),
+                true,
+            ),
+            (
+                "window at the policy maximum is accepted",
+                time_bounds(0, u(NOW + 86_400)),
+                true,
+            ),
+        ];
+        for (name, cond, ok) in cases {
+            assert_eq!(check_time_bounds(&cond, NOW).is_ok(), ok, "case: {name}");
+        }
+    }
+
+    #[test]
+    fn rejects_expired_bounds_before_relay() {
+        let xdr = envelope_with_cond(
+            vec![OperationBody::ChangeTrust(
+                stellar_base::xdr::ChangeTrustOp {
+                    line: stellar_base::xdr::ChangeTrustAsset::Native,
+                    limit: i64::MAX,
+                },
+            )],
+            WALLET_ACCOUNT,
+            true,
+            time_bounds(0, 1),
+        );
+        let result = validate_signed_xdr(&xdr, WALLET_ACCOUNT);
+        assert!(
+            matches!(result, Err(ApiError::BadRequest(ref m)) if m.contains("expired")),
+            "expected expiry rejection, got: {result:?}"
+        );
     }
 
     #[test]

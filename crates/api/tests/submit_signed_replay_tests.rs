@@ -2,9 +2,8 @@
 
 mod common;
 
-use axum::http::StatusCode;
 use axum::{body::Body, http::Request};
-use octo_api::{build_router, AppState};
+use octo_api::AppState;
 use octo_store::Store;
 use octo_wallet_core::StellarNetwork;
 use std::sync::Once;
@@ -34,6 +33,7 @@ async fn test_state() -> Option<AppState> {
     ))
 }
 
+#[allow(dead_code)]
 fn post_json_auth(uri: &str, body: &str, token: &str) -> Request<Body> {
     Request::builder()
         .method("POST")
@@ -44,11 +44,13 @@ fn post_json_auth(uri: &str, body: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
+#[allow(dead_code)]
 async fn auth_token(app: &axum::Router, state: &AppState) -> String {
     let email = format!("u-{}@octo.test", uuid::Uuid::new_v4().simple());
     common::signup_and_verify(app, state, &email).await
 }
 
+#[allow(dead_code)]
 async fn create_wallet_for(app: &axum::Router, token: &str) -> String {
     let kp = stellar_base::crypto::DalekKeyPair::random().unwrap();
     let body = common::wallet_body(app, token, &kp).await;
@@ -69,10 +71,7 @@ async fn create_wallet_for(app: &axum::Router, token: &str) -> String {
         .await
         .expect("read body");
     let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-    json["data"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    json["data"]["id"].as_str().unwrap().to_string()
 }
 
 #[tokio::test]

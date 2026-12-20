@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+/// Most live endpoints one wallet may register.
+const MAX_WEBHOOK_ENDPOINTS_PER_WALLET: i64 = 10;
+
 #[derive(Debug, Default, Deserialize)]
 pub struct CreateWebhookRequest {
     pub url: Option<String>,
@@ -62,6 +65,19 @@ pub async fn create_webhook(
 
     // Confirm the wallet exists (404 otherwise).
     let _ = state.store().get_wallet(wallet_id).await?;
+
+    // Bound endpoints per wallet: every deposit fans out to all of them, so an unbounded list
+    // turns one event into unbounded outbound work. Soft-deleted rows don't count against it.
+    let existing = state
+        .store()
+        .count_webhook_endpoints(wallet_id)
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    if existing >= MAX_WEBHOOK_ENDPOINTS_PER_WALLET {
+        return Err(ApiError::BadRequest(format!(
+            "webhook endpoint limit reached ({MAX_WEBHOOK_ENDPOINTS_PER_WALLET} per wallet);              delete one before adding another"
+        )));
+    }
 
     // Generate a secret if none supplied.
     let secret = req.secret.unwrap_or_else(generate_secret);
@@ -165,8 +181,14 @@ mod tests {
 
     #[test]
     fn webhook_host_guard_rejects_only_the_configured_host() {
-        assert!(targets_host("https://API.octo.dev:8443/hooks", "api.octo.dev"));
-        assert!(!targets_host("https://customer.example/hooks", "api.octo.dev"));
+        assert!(targets_host(
+            "https://API.octo.dev:8443/hooks",
+            "api.octo.dev"
+        ));
+        assert!(!targets_host(
+            "https://customer.example/hooks",
+            "api.octo.dev"
+        ));
     }
 }
 
@@ -377,10 +399,7 @@ pub async fn delete_webhook(
         return Err(ApiError::NotFound);
     }
 
-    state
-        .store()
-        .delete_webhook(endpoint_id)
-        .await?;
+    state.store().delete_webhook(endpoint_id).await?;
 
     Ok(Envelope::ok(serde_json::json!({
         "id": endpoint_id,
@@ -405,7 +424,11 @@ pub async fn list_webhooks(
     // Confirm the wallet exists (404 otherwise).
     let _ = state.store().get_wallet(wallet_id).await?;
 
-    let eps = state.store().active_webhook_endpoints(wallet_id).await?;
+    // Lists inactive endpoints too (the caller owns them); `?include_deleted=` adds soft-deleted.
+    let eps = state
+        .store()
+        .list_webhooks(wallet_id, q.include_deleted.unwrap_or(false))
+        .await?;
     let health_map = state
         .store()
         .wallet_webhook_delivery_health(wallet_id)

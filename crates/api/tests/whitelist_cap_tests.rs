@@ -99,7 +99,7 @@ async fn add_address_succeeds_up_to_the_cap() {
 
     // Add addresses up to the cap (assume 50).
     for i in 0..50 {
-        let address = format!("GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD");
+        let address = valid_account_id();
         let label = format!("label_{}", i);
         let resp = app
             .clone()
@@ -134,11 +134,11 @@ async fn add_address_rejects_once_cap_reached() {
     for i in 0..50 {
         sqlx::query(
             "INSERT INTO whitelisted_addresses (id, wallet_id, address, label, created_at)
-             VALUES ($1, $2::uuid, $3, $4, NOW())"
+             VALUES ($1, $2::uuid, $3, $4, NOW())",
         )
-        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4())
         .bind(&wallet_id)
-        .bind("GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD")
+        .bind(valid_account_id())
         .bind(Some(format!("address_{}", i)))
         .execute(state.store().pool())
         .await
@@ -150,7 +150,7 @@ async fn add_address_rejects_once_cap_reached() {
         .clone()
         .oneshot(post_json_auth(
             &format!("/v1/wallets/{wallet_id}/whitelist"),
-            r#"{"address":"GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD"}"#,
+            &format!(r#"{{"address":"{}"}}"#, valid_account_id()),
             &token,
         ))
         .await
@@ -175,14 +175,14 @@ async fn remove_address_frees_a_slot_under_the_cap() {
     // Insert 50 whitelisted addresses (at the cap).
     let mut entry_ids = vec![];
     for i in 0..50 {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::new_v4();
         sqlx::query(
             "INSERT INTO whitelisted_addresses (id, wallet_id, address, label, created_at)
-             VALUES ($1, $2::uuid, $3, $4, NOW())"
+             VALUES ($1, $2::uuid, $3, $4, NOW())",
         )
-        .bind(&id)
+        .bind(id)
         .bind(&wallet_id)
-        .bind("GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD")
+        .bind(valid_account_id())
         .bind(Some(format!("address_{}", i)))
         .execute(state.store().pool())
         .await
@@ -206,7 +206,7 @@ async fn remove_address_frees_a_slot_under_the_cap() {
         .clone()
         .oneshot(post_json_auth(
             &format!("/v1/wallets/{wallet_id}/whitelist"),
-            r#"{"address":"GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD"}"#,
+            &format!(r#"{{"address":"{}"}}"#, valid_account_id()),
             &token,
         ))
         .await
@@ -215,4 +215,15 @@ async fn remove_address_frees_a_slot_under_the_cap() {
         resp.status().is_success(),
         "adding a new address should succeed after freeing a slot"
     );
+}
+
+/// A fresh, genuinely valid `G...` account id.
+///
+/// These tests previously used a hand-written literal whose strkey CRC was wrong, so the route
+/// rejected it as malformed — the assertions never exercised what they claimed to.
+fn valid_account_id() -> String {
+    stellar_base::crypto::DalekKeyPair::random()
+        .unwrap()
+        .public_key()
+        .account_id()
 }

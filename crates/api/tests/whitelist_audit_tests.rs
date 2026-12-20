@@ -60,11 +60,6 @@ fn delete_auth(uri: &str, token: &str) -> Request<Body> {
         .unwrap()
 }
 
-async fn auth_token(app: &axum::Router, state: &AppState) -> String {
-    let email = format!("u-{}@octo.test", uuid::Uuid::new_v4().simple());
-    common::signup_and_verify(app, state, &email).await
-}
-
 async fn create_wallet_for(app: &axum::Router, token: &str) -> String {
     let kp = stellar_base::crypto::DalekKeyPair::random().unwrap();
     let body = common::wallet_body(app, token, &kp).await;
@@ -94,8 +89,14 @@ async fn add_address_writes_an_audit_log_entry() {
         return;
     };
     let app = build_router(state.clone());
-    let token = auth_token(&app, &state).await;
-    let (_, user_id) = common::signup_and_verify_full(&app, &state, &format!("u-{}@octo.test", uuid::Uuid::new_v4().simple())).await;
+    // One user, not two: this used to sign up a second account for the token, so every action
+    // ran as that user while the audit query looked at this one — which only had its signup entry.
+    let (token, user_id) = common::signup_and_verify_full(
+        &app,
+        &state,
+        &format!("u-{}@octo.test", uuid::Uuid::new_v4().simple()),
+    )
+    .await;
     let wallet_id = create_wallet_for(&app, &token).await;
 
     // Add an address via the API.
@@ -103,7 +104,7 @@ async fn add_address_writes_an_audit_log_entry() {
         .clone()
         .oneshot(post_json_auth(
             &format!("/v1/wallets/{wallet_id}/whitelist"),
-            r#"{"address":"GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD"}"#,
+            &format!(r#"{{"address":"{}"}}"#, valid_account_id()),
             &token,
         ))
         .await
@@ -119,7 +120,10 @@ async fn add_address_writes_an_audit_log_entry() {
     .await
     .expect("fetch audit logs");
 
-    assert!(!audit_logs.is_empty(), "should have at least one audit log entry");
+    assert!(
+        !audit_logs.is_empty(),
+        "should have at least one audit log entry"
+    );
     let (action, _) = &audit_logs[0];
     assert!(
         action.contains("add") || action.contains("whitelist") || action.contains("address"),
@@ -135,8 +139,14 @@ async fn remove_address_writes_an_audit_log_entry() {
         return;
     };
     let app = build_router(state.clone());
-    let token = auth_token(&app, &state).await;
-    let (_, user_id) = common::signup_and_verify_full(&app, &state, &format!("u-{}@octo.test", uuid::Uuid::new_v4().simple())).await;
+    // One user, not two: this used to sign up a second account for the token, so every action
+    // ran as that user while the audit query looked at this one — which only had its signup entry.
+    let (token, user_id) = common::signup_and_verify_full(
+        &app,
+        &state,
+        &format!("u-{}@octo.test", uuid::Uuid::new_v4().simple()),
+    )
+    .await;
     let wallet_id = create_wallet_for(&app, &token).await;
 
     // Add an address first.
@@ -144,7 +154,7 @@ async fn remove_address_writes_an_audit_log_entry() {
         .clone()
         .oneshot(post_json_auth(
             &format!("/v1/wallets/{wallet_id}/whitelist"),
-            r#"{"address":"GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD"}"#,
+            &format!(r#"{{"address":"{}"}}"#, valid_account_id()),
             &token,
         ))
         .await
@@ -174,7 +184,10 @@ async fn remove_address_writes_an_audit_log_entry() {
     .await
     .expect("fetch audit logs");
 
-    assert!(!audit_logs.is_empty(), "should have at least one audit log entry");
+    assert!(
+        !audit_logs.is_empty(),
+        "should have at least one audit log entry"
+    );
     let (action, _) = &audit_logs[0];
     assert!(
         action.contains("remove") || action.contains("delete") || action.contains("whitelist"),
@@ -190,8 +203,14 @@ async fn whitelist_audit_entries_never_include_the_full_allowlist_or_secret_mate
         return;
     };
     let app = build_router(state.clone());
-    let token = auth_token(&app, &state).await;
-    let (_, user_id) = common::signup_and_verify_full(&app, &state, &format!("u-{}@octo.test", uuid::Uuid::new_v4().simple())).await;
+    // One user, not two: this used to sign up a second account for the token, so every action
+    // ran as that user while the audit query looked at this one — which only had its signup entry.
+    let (token, user_id) = common::signup_and_verify_full(
+        &app,
+        &state,
+        &format!("u-{}@octo.test", uuid::Uuid::new_v4().simple()),
+    )
+    .await;
     let wallet_id = create_wallet_for(&app, &token).await;
 
     // Add multiple addresses.
@@ -200,7 +219,11 @@ async fn whitelist_audit_entries_never_include_the_full_allowlist_or_secret_mate
             .clone()
             .oneshot(post_json_auth(
                 &format!("/v1/wallets/{wallet_id}/whitelist"),
-                &format!(r#"{{"address":"GDZST3XVCDTUJ76ZAV2HA72KYJE4P5VXLC7RVNPQZQ6SXZCQWBKBGQYD","label":"addr{}"}}"#, i),
+                &format!(
+                    r#"{{"address":"{}","label":"addr{}"}}"#,
+                    valid_account_id(),
+                    i
+                ),
                 &token,
             ))
             .await
@@ -208,13 +231,12 @@ async fn whitelist_audit_entries_never_include_the_full_allowlist_or_secret_mate
     }
 
     // Fetch all audit logs for this user.
-    let audit_logs: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT action, target FROM audit_logs WHERE user_id = $1::uuid"
-    )
-    .bind(&user_id)
-    .fetch_all(state.store().pool())
-    .await
-    .expect("fetch audit logs");
+    let audit_logs: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT action, target FROM audit_logs WHERE user_id = $1::uuid")
+            .bind(&user_id)
+            .fetch_all(state.store().pool())
+            .await
+            .expect("fetch audit logs");
 
     for (action, target) in audit_logs {
         // The audit log should not contain the full allowlist or sensitive material.
@@ -225,4 +247,15 @@ async fn whitelist_audit_entries_never_include_the_full_allowlist_or_secret_mate
             log_content
         );
     }
+}
+
+/// A fresh, genuinely valid `G...` account id.
+///
+/// These tests previously used a hand-written literal whose strkey CRC was wrong, so the route
+/// rejected it as malformed — the assertions never exercised what they claimed to.
+fn valid_account_id() -> String {
+    stellar_base::crypto::DalekKeyPair::random()
+        .unwrap()
+        .public_key()
+        .account_id()
 }

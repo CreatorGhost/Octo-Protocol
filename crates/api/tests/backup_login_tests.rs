@@ -2,8 +2,8 @@
 
 mod common;
 
-use axum::http::{Request, StatusCode};
 use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use octo_api::{build_router, AppState};
 use octo_store::Store;
 use octo_wallet_core::StellarNetwork;
@@ -54,7 +54,11 @@ fn get_auth(uri: &str, token: &str) -> Request<Body> {
 
 async fn create_wallet_req(app: &axum::Router, token: &str) -> Request<Body> {
     let kp = stellar_base::crypto::DalekKeyPair::random().unwrap();
-    let body = common::wallet_body(app, token, &kp).await;
+    // These tests read the wallet's backup blob back, so it has to be supplied at creation —
+    // the shared helper omits it, which left `encrypted_backup` null.
+    let body = common::wallet_body(app, token, &kp)
+        .await
+        .replace('}', r#","encrypted_backup":"test-encrypted-backup-blob"}"#);
     Request::builder()
         .method("POST")
         .uri("/v1/wallets")
@@ -70,7 +74,7 @@ async fn generate_api_key(app: &axum::Router, wallet_id: &str, token: &str) -> S
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(&format!("/v1/wallets/{}/api-key", wallet_id))
+                .uri(format!("/v1/wallets/{}/api-key", wallet_id))
                 .header("authorization", format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -162,7 +166,10 @@ async fn get_backup_succeeds_with_owner_login_jwt() {
         "get_backup should succeed with owner JWT"
     );
     let j = body_json(resp).await;
-    assert!(j["data"]["encrypted_backup"].is_string(), "should return encrypted_backup");
+    assert!(
+        j["data"]["encrypted_backup"].is_string(),
+        "should return encrypted_backup"
+    );
 }
 
 #[tokio::test]

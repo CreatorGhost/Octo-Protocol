@@ -20,52 +20,59 @@ impl Store {
         key: &str,
         request_hash: &str,
     ) -> Result<IdempotencyClaim, StoreError> {
-        let claimed: Option<i32> = sqlx::query_scalar(
-            r#"
-            INSERT INTO idempotency_keys (wallet_id, scope, key, request_hash, expires_at)
-            VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
-            ON CONFLICT (wallet_id, scope, key) DO UPDATE SET
-                request_hash = EXCLUDED.request_hash,
-                status_code = NULL,
-                response = NULL,
-                created_at = now(),
-                expires_at = EXCLUDED.expires_at
-            WHERE idempotency_keys.expires_at <= now()
-            RETURNING 1
-            "#,
-        )
-        .bind(wallet_id)
-        .bind(scope)
-        .bind(key)
-        .bind(request_hash)
-        .bind(IDEMPOTENCY_KEY_TTL_SECS as f64)
-        .fetch_optional(&self.pool)
-        .await?;
-        if claimed.is_some() {
-            return Ok(IdempotencyClaim::Claimed);
-        }
-
-        let (stored_hash, status_code, response): (String, Option<i16>, Option<serde_json::Value>) =
-            sqlx::query_as(
-                "SELECT request_hash, status_code, response FROM idempotency_keys
-                 WHERE wallet_id = $1 AND scope = $2 AND key = $3",
+        // A row purged or released between the insert and the read is claimed again, not an error.
+        for _ in 0..2 {
+            let claimed: Option<i32> = sqlx::query_scalar(
+                r#"
+                INSERT INTO idempotency_keys (wallet_id, scope, key, request_hash, expires_at)
+                VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+                ON CONFLICT (wallet_id, scope, key) DO UPDATE SET
+                    request_hash = EXCLUDED.request_hash,
+                    status_code = NULL,
+                    response = NULL,
+                    created_at = now(),
+                    expires_at = EXCLUDED.expires_at
+                WHERE idempotency_keys.expires_at <= now()
+                RETURNING 1
+                "#,
             )
             .bind(wallet_id)
             .bind(scope)
             .bind(key)
-            .fetch_one(&self.pool)
+            .bind(request_hash)
+            .bind(IDEMPOTENCY_KEY_TTL_SECS as f64)
+            .fetch_optional(&self.pool)
             .await?;
-        Ok(if stored_hash != request_hash {
-            IdempotencyClaim::Mismatch
-        } else {
-            match (status_code, response) {
-                (Some(code), Some(response)) => IdempotencyClaim::Replay {
-                    status_code: u16::try_from(code).unwrap_or(500),
-                    response,
-                },
-                _ => IdempotencyClaim::InProgress,
+            if claimed.is_some() {
+                return Ok(IdempotencyClaim::Claimed);
             }
-        })
+
+            let existing: Option<(String, Option<i16>, Option<serde_json::Value>)> =
+                sqlx::query_as(
+                    "SELECT request_hash, status_code, response FROM idempotency_keys
+                     WHERE wallet_id = $1 AND scope = $2 AND key = $3",
+                )
+                .bind(wallet_id)
+                .bind(scope)
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+            let Some((stored_hash, status_code, response)) = existing else {
+                continue;
+            };
+            return Ok(if stored_hash != request_hash {
+                IdempotencyClaim::Mismatch
+            } else {
+                match (status_code, response) {
+                    (Some(code), Some(response)) => IdempotencyClaim::Replay {
+                        status_code: u16::try_from(code).unwrap_or(500),
+                        response,
+                    },
+                    _ => IdempotencyClaim::InProgress,
+                }
+            });
+        }
+        Ok(IdempotencyClaim::InProgress)
     }
 
     /// Store the finished response for a claimed key so later retries replay it.

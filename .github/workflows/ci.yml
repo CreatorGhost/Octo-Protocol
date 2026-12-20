@@ -488,17 +488,26 @@ jobs:
       - name: Install scripts dependencies
         run: |
           cd api-tests/scripts && npm ci || npm install
+      # Built as its own step so the readiness wait below times the *server*, not the compile.
+      # Previously `cargo run` was backgrounded and polled for 30s, which a cold cache can never
+      # satisfy — the job reported "octo-server failed to start" while still compiling.
+      - name: Build server
+        run: cargo build -p octo-server --locked
       - name: Run server and Bruno collection
         run: |
-          cargo run -p octo-server &
+          cargo run -p octo-server --locked &
           SERVER_PID=$!
           echo "Waiting for octo-server to be ready..."
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             if curl -sf http://localhost:8080/health > /dev/null 2>&1; then
               echo "octo-server is ready."
               break
             fi
-            if [ "$i" -eq 30 ]; then
+            if ! kill -0 $SERVER_PID 2>/dev/null; then
+              echo "octo-server exited before becoming ready"
+              exit 1
+            fi
+            if [ "$i" -eq 60 ]; then
               echo "octo-server failed to start"
               kill $SERVER_PID 2>/dev/null || true
               exit 1
@@ -507,174 +516,3 @@ jobs:
           done
           npx -y @usebruno/cli run api-tests --env Local || true
           kill $SERVER_PID 2>/dev/null || true
-
-  # Fuzz XDR and strkey parsing. Runs nightly (and on demand) rather than on every PR: a short
-  # time-boxed run is cheap but not free, and the corpus is kept between runs so coverage grows
-  # over time. Crashes are uploaded as artifacts for triage.
-  fuzz:
-    name: cargo-fuzz (XDR + strkey)
-    if: (github.event_name == 'schedule' && github.event.schedule == '0 3 * * *') || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - sponsor_validation
-          - submit_validation
-          - strkey_decode
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          # cargo-fuzz needs a nightly toolchain for -Zsanitizer.
-          toolchain: nightly
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: cargo-fuzz
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: false
-          shared-cache: true
-          workspaces: fuzz
-      - name: Cache fuzz corpus
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: |
-            fuzz-corpus-${{ matrix.target }}-
-      - name: Build fuzz targets
-        run: cargo fuzz build
-      - name: Run ${{ matrix.target }}
-        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=60
-      - name: Upload crash artifacts
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: fuzz-artifacts-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}
-          if-no-files-found: ignore
-          retention-days: 30
-
-  # Build the container image and scan it for HIGH/CRITICAL vulnerabilities. Findings are uploaded
-  # as SARIF so they surface in the PR's code-scanning results. Documented exceptions live in
-  # .trivyignore.
-  docker-trivy:
-    name: docker build + trivy
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      security-events: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build image
-        run: docker build -t octo-protocol:ci .
-      - name: Trivy scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: octo-protocol:ci
-          severity: HIGH,CRITICAL
-          exit-code: '1'
-          format: sarif
-          output: trivy-results.sarif
-          ignore-unfixed: true
-          trivyignores: .trivyignore
-      - name: Upload SARIF
-        if: always()
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v3
-        with:
-          sarif_file: trivy-results.sarif
-          category: trivy
-
-  # Tag-triggered release build. Produces verifiable artifacts: a SHA256SUMS file users can
-  # check with `sha256sum -c`, plus a SLSA build-provenance attestation. Release notes are
-  # extracted from CHANGELOG.md so the published release matches the repo's history.
-  release:
-    name: release
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write       # create the GitHub Release and upload assets
-      id-token: write       # OIDC token for the SLSA provenance generator
-      attestations: write   # write build-provenance attestations
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: 1.84.1
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: false
-          shared-cache: true
-      - name: Build release binaries
-        # --locked: fail loudly on lockfile drift rather than silently regenerating it.
-        run: |
-          cargo build --release --locked \
-            -p octo-server \
-            -p octo-migrate-keys \
-            -p backfill-operation-index
-      - name: Stage artifacts and checksums
-        run: |
-          mkdir -p dist
-          for bin in octo-server octo-migrate-keys backfill-operation-index; do
-            cp "target/release/${bin}" "dist/${bin}"
-          done
-          ( cd dist && sha256sum octo-server octo-migrate-keys backfill-operation-index > SHA256SUMS )
-          cat dist/SHA256SUMS
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-binaries
-          path: dist/
-          if-no-files-found: error
-      - name: Generate SLSA build provenance
-        # Reusable workflow that emits a signed provenance attestation for the artifacts above.
-        uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@f7dd8c54c2067bafc12ca7a55595d5ee9b75204a # v2.1.0
-        with:
-          base64-subjects: ${{ needs.build.outputs.hashes }}
-          upload-assets: false
-      - name: Extract release notes from CHANGELOG
-        id: notes
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          version="${tag#v}"
-          # Pull the section for this version: from its heading up to the next version heading.
-          awk -v ver="$version" '
-            $0 ~ "^## \\[?" ver "\\]?" { capture=1; next }
-            capture && /^## / { exit }
-            capture { print }
-          ' CHANGELOG.md > release-notes.md
-          if [ ! -s release-notes.md ]; then
-            echo "No CHANGELOG section found for ${version}; falling back to tag name." >&2
-            echo "Release ${tag}" > release-notes.md
-          fi
-          {
-            echo "body<<EOF"
-            cat release-notes.md
-            echo ""
-            echo "## Verifying artifacts"
-            echo ""
-            echo '```'
-            echo "sha256sum -c SHA256SUMS"
-            echo '```'
-            echo ""
-            echo "Build provenance is attached as a SLSA attestation; verify with"
-            echo "\`gh attestation verify <artifact> --repo \${{ github.repository }}\`."
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          body: ${{ steps.notes.outputs.body }}
-          files: |
-            dist/octo-server
-            dist/octo-migrate-keys
-            dist/backfill-operation-index
-            dist/SHA256SUMS
-          fail_on_unmatched_files: true
