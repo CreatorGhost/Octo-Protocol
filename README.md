@@ -375,11 +375,13 @@ MIT — see [LICENSE](LICENSE).
 <!-- handsoff-issue-754 -->
 - #754: fix(auth): Make refresh-token rotation atomic under concurrent requests
 
+<!-- handsoff-issue-763 -->
+- #763: fix(apikeys): Enforce key expiry and revocation atomically at authorization time
+
 <!-- handsoff-issue-770 -->
 - #770: fix(wallets): Make wallet ownership checks consistent across nested routes
 
 <!-- handsoff-issue-771 -->
 - #771: fix(wallets): Reject archive transitions for wallets with active financial activity
-
 <!-- handsoff-issue-756 -->
 - #756: fix(api): Preserve deterministic keyset pagination for timestamp collisions
