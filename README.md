@@ -372,6 +372,9 @@ MIT — see [LICENSE](LICENSE).
 <!-- handsoff-issue-750 -->
 - #750: fix(auth): Reject ambiguous duplicate Authorization headers consistently
 
+<!-- handsoff-issue-763 -->
+- #763: fix(apikeys): Enforce key expiry and revocation atomically at authorization time
+
 <!-- handsoff-issue-770 -->
 - #770: fix(wallets): Make wallet ownership checks consistent across nested routes
 
