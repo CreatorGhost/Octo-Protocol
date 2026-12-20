@@ -259,6 +259,7 @@ impl Horizon {
         match &result {
             Ok(_) => span.record("outcome", "success"),
             Err(ResilienceError::Circuit) => span.record("outcome", "circuit_open"),
+            Err(ResilienceError::Cancelled) => span.record("outcome", "cancelled"),
             Err(ResilienceError::Exhausted(FetchError::NotFound)) => {
                 span.record("outcome", "not_found")
             }
@@ -345,6 +346,7 @@ impl Horizon {
         match &result {
             Ok(_) => span.record("outcome", "success"),
             Err(ResilienceError::Circuit) => span.record("outcome", "circuit_open"),
+            Err(ResilienceError::Cancelled) => span.record("outcome", "cancelled"),
             Err(ResilienceError::Exhausted(FetchError::NotFound)) => {
                 span.record("outcome", "not_found")
             }
@@ -354,6 +356,7 @@ impl Horizon {
         match result {
             Ok(info) => Ok(info),
             Err(ResilienceError::Circuit) => Err(ApiError::Internal),
+            Err(ResilienceError::Cancelled) => Err(ApiError::Internal),
             Err(ResilienceError::Exhausted(FetchError::NotFound)) => Err(ApiError::NotFound),
             Err(ResilienceError::Exhausted(_)) => Err(ApiError::Internal),
         }
@@ -437,6 +440,9 @@ impl Horizon {
             Err(ResilienceError::Circuit) => {
                 span.record("outcome", "circuit_open");
             }
+            Err(ResilienceError::Cancelled) => {
+                span.record("outcome", "cancelled");
+            }
             Err(ResilienceError::Exhausted(FetchError::TxRejected)) => {
                 span.record("outcome", "rejected");
             }
@@ -448,6 +454,7 @@ impl Horizon {
         match result {
             Ok(r) => Ok(r),
             Err(ResilienceError::Circuit) => Err(ApiError::Internal),
+            Err(ResilienceError::Cancelled) => Err(ApiError::Internal),
             Err(ResilienceError::Exhausted(FetchError::TxRejected)) => Err(ApiError::BadRequest(
                 "transaction rejected by network".into(),
             )),
@@ -516,6 +523,7 @@ fn map_result<T>(r: Result<T, ResilienceError<FetchError>>) -> Result<T, ApiErro
     match r {
         Ok(v) => Ok(v),
         Err(ResilienceError::Circuit) => Err(ApiError::Internal),
+        Err(ResilienceError::Cancelled) => Err(ApiError::Internal),
         Err(ResilienceError::Exhausted(FetchError::NotFound)) => Err(ApiError::NotFound),
         Err(ResilienceError::Exhausted(_)) => Err(ApiError::Internal),
     }

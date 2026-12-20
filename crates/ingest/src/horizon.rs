@@ -193,6 +193,7 @@ impl HorizonPayments {
         match &result {
             Ok(_) => span.record("outcome", "success"),
             Err(ResilienceError::Circuit) => span.record("outcome", "circuit_open"),
+            Err(ResilienceError::Cancelled) => span.record("outcome", "cancelled"),
             Err(ResilienceError::Exhausted(IngestFetchError::Decode)) => {
                 span.record("outcome", "decode_error")
             }
@@ -202,6 +203,7 @@ impl HorizonPayments {
         match result {
             Ok(records) => Ok(records),
             Err(ResilienceError::Circuit) => Err(HorizonError::CircuitOpen),
+            Err(ResilienceError::Cancelled) => Err(HorizonError::Request),
             Err(ResilienceError::Exhausted(IngestFetchError::Decode)) => Err(HorizonError::Decode),
             Err(ResilienceError::Exhausted(_)) => Err(HorizonError::Request),
         }
