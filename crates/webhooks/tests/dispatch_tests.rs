@@ -9,8 +9,11 @@ use axum::Router;
 use octo_resilience::RetryPolicy;
 use octo_store::{NewWallet, Store, WebhookDelivery};
 use octo_webhooks::{sign, Event, WebhookSender, RESPONSE_SNIPPET_MAX_BYTES};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
 static LOAD_ENV: Once = Once::new();
@@ -213,6 +216,213 @@ async fn dispatch_never_stores_an_echoed_secret_in_the_snippet() {
     assert!(!snippet.contains("dispatch-secret"));
 }
 
+/// A raw TCP endpoint that accepts every connection and never completes the exchange.
+///
+/// With `send_headers`, it first answers `200` with a promised body it never finishes (a slow
+/// body); otherwise it reads the request and goes silent (a slow connect/response).
+async fn stalling_endpoint(send_headers: bool) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                if send_headers {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc")
+                        .await;
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    addr
+}
+
+/// Like [`harness`], but delivering to `addr` with an optional total delivery deadline.
+async fn harness_at(addr: SocketAddr, deadline: Option<Duration>) -> Option<Harness> {
+    let url = database_url()?;
+    std::env::set_var("OCTO_ALLOW_LOCAL_WEBHOOKS", "1");
+    let store = Store::connect(&url).await.expect("connect");
+    store.migrate().await.expect("migrate");
+    let wallet = store
+        .create_wallet(NewWallet {
+            network: "testnet",
+            stellar_account_g: &format!("GWEBHOOKAT-{}", Uuid::new_v4().simple()),
+            sealed_ciphertext: b"ct",
+            sealed_nonce: b"n",
+            sealed_salt: b"s",
+            sealed_scheme: 1,
+            label: None,
+            user_id: None,
+            description: None,
+        })
+        .await
+        .unwrap();
+    let ep = store
+        .create_webhook_endpoint(wallet.id, &format!("http://{addr}/hook"), "dispatch-secret")
+        .await
+        .unwrap();
+    let mut sender = WebhookSender::new(store.clone()).with_retry_policy(RetryPolicy {
+        max_attempts: 3,
+        base_delay_ms: 10,
+        max_delay_ms: 20,
+        ..RetryPolicy::default()
+    });
+    if let Some(deadline) = deadline {
+        sender = sender.with_delivery_timeout(deadline);
+    }
+    Some(Harness {
+        store,
+        sender,
+        wallet_id: wallet.id,
+        endpoint_id: ep.id,
+        hits: Arc::new(AtomicU32::new(0)),
+    })
+}
+
+/// A raw TCP endpoint answering the n-th connection with `responses[n]` (last one repeats).
+async fn scripted_endpoint(responses: Vec<&'static str>) -> (SocketAddr, Arc<AtomicU32>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicU32::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let n = hits.fetch_add(1, Ordering::SeqCst) as usize;
+            let reply = responses[n.min(responses.len() - 1)];
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(reply.as_bytes()).await;
+            });
+        }
+    });
+    (addr, counter)
+}
+
+#[tokio::test]
+async fn one_total_deadline_bounds_retries_against_a_silent_endpoint() {
+    let addr = stalling_endpoint(false).await;
+    let Some(h) = harness_at(addr, Some(Duration::from_millis(400))).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    // Three per-request timeouts would take ~30s; the single deadline must cap it well below.
+    let started = Instant::now();
+    h.sender.dispatch(h.wallet_id, &event()).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "deadline not applied"
+    );
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "failed");
+    assert_eq!(d.response_code, None);
+}
+
+#[tokio::test]
+async fn one_total_deadline_bounds_a_slow_response_body() {
+    let addr = stalling_endpoint(true).await;
+    let Some(h) = harness_at(addr, Some(Duration::from_millis(400))).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let started = Instant::now();
+    h.sender.dispatch(h.wallet_id, &event()).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "body read not bounded"
+    );
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "failed");
+    assert!(d.attempts >= 1);
+}
+
+#[tokio::test]
+async fn retry_after_seconds_delays_the_retry_before_success() {
+    let (addr, _) = scripted_endpoint(vec![
+        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let started = Instant::now();
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 1);
+    assert!(started.elapsed() >= Duration::from_secs(1), "hint ignored");
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "delivered");
+    assert_eq!(d.attempts, 2);
+}
+
+#[tokio::test]
+async fn malformed_retry_after_falls_back_to_normal_backoff() {
+    let (addr, _) = scripted_endpoint(vec![
+        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: soon\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let started = Instant::now();
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 1);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "fallback too slow"
+    );
+    assert_eq!(only_delivery(&h).await.status, "delivered");
+}
+
+#[tokio::test]
+async fn a_deleted_endpoint_gets_no_dispatch_after_deletion() {
+    let (addr, hits) = scripted_endpoint(vec![
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    h.store.delete_webhook(h.endpoint_id).await.unwrap();
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_queued_retry_is_not_sent_once_the_endpoint_is_deleted() {
+    // The 503 asks for a 1s wait; the endpoint is soft-deleted during that wait.
+    let (addr, hits) = scripted_endpoint(vec![
+        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ])
+    .await;
+    let Some(h) = harness_at(addr, None).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    let store = h.store.clone();
+    let endpoint_id = h.endpoint_id;
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        store.delete_webhook(endpoint_id).await.unwrap();
+    });
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 0);
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "retry sent after deletion");
+    // The historical row is kept, not removed by the deletion.
+    let d = only_delivery(&h).await;
+    assert_eq!(d.status, "failed");
+}
 /// Every attempt's `(signature header, raw body bytes)` as the sink received them.
 type Attempts = Vec<(Option<String>, Vec<u8>)>;
 

@@ -6,12 +6,10 @@ use crate::json::parse_optional;
 use crate::state::AppState;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use octo_store::IdempotencyClaim;
 use octo_wallet_core::encode_muxed;
-use sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -50,14 +48,7 @@ pub struct CreatePaymentLinkRequest {
     pub amount_usdc_stroops: Option<i64>,
 }
 
-/// Idempotency scope for payment link creation; keys are namespaced per wallet and scope.
-const CREATE_LINK_IDEMPOTENCY_SCOPE: &str = "payment_link.create";
-
 /// `POST /v1/wallets/:id/payment-links`
-///
-/// Honours an optional `Idempotency-Key` header (#453): a retry with the same key and body
-/// replays the original `201` response instead of creating a second link, the same key with a
-/// different body is `409`, and keys expire after `IDEMPOTENCY_KEY_TTL_SECS` (24h).
 pub async fn create_payment_link(
     State(state): State<AppState>,
     Path(wallet_id): Path<Uuid>,
@@ -237,8 +228,8 @@ async fn create_link(
         })
         .await?;
 
-    let url = checkout_url(state, &link.slug);
-    Ok(PaymentLinkView {
+    let url = checkout_url(&state, &link.slug);
+    let (code, json) = Envelope::created(PaymentLinkView {
         id: link.id,
         slug: link.slug,
         name: link.name,
@@ -250,7 +241,8 @@ async fn create_link(
         collected_usdc_stroops: 0,
         created_at: link.created_at,
         url,
-    })
+    });
+    Ok((code, json))
 }
 
 /// `GET /v1/wallets/:id/payment-links`
