@@ -66,6 +66,30 @@ mod tests {
     }
 
     #[test]
+    fn accepts_max_and_rejects_max_plus_one_for_each_limit() {
+        // "é" is 2 bytes and "😀" is 4, so the multibyte rows prove the limit counts characters.
+        for (field, max) in [
+            ("label", WALLET_LABEL_MAX),
+            ("description", WALLET_DESCRIPTION_MAX),
+            ("customer_ref", CUSTOMER_REF_MAX),
+        ] {
+            for unit in ["a", "é", "😀"] {
+                let at_max = unit.repeat(max);
+                let cleaned = clean_text(field, &at_max, max).unwrap();
+                assert_eq!(
+                    cleaned.as_deref(),
+                    Some(at_max.as_str()),
+                    "{field} {unit:?} at max"
+                );
+                assert!(
+                    clean_text(field, &unit.repeat(max + 1), max).is_err(),
+                    "{field} {unit:?} at max + 1 must be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rejects_control_and_spoofing_characters() {
         for bad in [
             "a\nb",
