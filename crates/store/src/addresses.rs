@@ -11,6 +11,10 @@ impl Store {
     ///
     /// The counter bump and the insert happen in one transaction with a row lock, so two
     /// concurrent callers always get distinct, gap-free-enough ids and never collide.
+    ///
+    /// `customer_ref` is unique per wallet (enforced by the database unique constraint).
+    /// Concurrent allocations of the same reference race on that constraint: exactly one
+    /// caller wins and the others receive [`StoreError::Conflict`].
     pub async fn allocate_address(
         &self,
         wallet_id: Uuid,
@@ -40,6 +44,10 @@ impl Store {
     /// One `UPDATE ... RETURNING` reserves a contiguous block of muxed ids under the wallet's row
     /// lock, so concurrent batches serialize and never overlap; any failed insert (e.g. a
     /// duplicate `customer_ref`) rolls back the whole batch, counter bump included.
+    ///
+    /// `customer_ref` uniqueness is scoped per wallet and enforced by the database unique
+    /// constraint rather than a pre-check, so concurrent allocations of the same reference are
+    /// race-safe: exactly one caller wins and the rest receive [`StoreError::Conflict`].
     pub async fn allocate_addresses(
         &self,
         wallet_id: Uuid,
@@ -86,6 +94,24 @@ impl Store {
         }
 
         tx.commit().await?;
+
+        // Recheck ownership and canonical reference after allocation so a concurrent winner's
+        // reference data is never assigned to or leaked to this caller.
+        for address in &addresses {
+            if address.wallet_id != wallet_id {
+                return Err(StoreError::Conflict);
+            }
+            if let Some(expected_ref) = address.customer_ref.as_deref() {
+                let canonical = self
+                    .address_by_customer_ref(wallet_id, expected_ref)
+                    .await?;
+                match canonical {
+                    Some(row) if row.id == address.id => {}
+                    _ => return Err(StoreError::Conflict),
+                }
+            }
+        }
+
         Ok(addresses)
     }
 
