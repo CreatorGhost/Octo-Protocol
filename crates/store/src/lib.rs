@@ -65,7 +65,7 @@ pub use models::{
     Address, ApiKey, AuditLog, DenylistedToken, EmailOtp, GasSponsorshipConfig, IdempotencyClaim,
     NewDeposit, NewPaymentLink, NewSponsoredTx, PaymentLink, PaymentLinkPayment, PaymentLinkUpdate,
     Session, SponsoredTransaction, Transaction, TransactionFilter, User, Wallet, WebhookDelivery,
-    WebhookEndpoint, WhitelistedAddress, Withdrawal, WithdrawalAllowlistConfig,
+    WebhookEndpoint, WebhookEndpointHealthSummary, WhitelistedAddress, Withdrawal, WithdrawalAllowlistConfig,
 };
 
 use sqlx::postgres::{PgPool, PgPoolOptions};

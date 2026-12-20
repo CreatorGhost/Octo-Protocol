@@ -238,7 +238,8 @@ impl SignatureParts {
     /// Parse a 65-byte `r || s || v` buffer.
     ///
     /// Returns [`EvmError::InvalidSignature`] if the recovery id is not
-    /// `0` or `1`, or if the `(r, s)` scalars are not a valid signature.
+    /// `0` or `1`, if the `(r, s)` scalars are not a valid signature, or if
+    /// `s` is high (EIP-2), since `(r, n - s)` would also verify.
     pub fn from_bytes(bytes: &[u8; 65]) -> Result<Self, EvmError> {
         let mut r = [0u8; 32];
         let mut s = [0u8; 32];
@@ -248,6 +249,10 @@ impl SignatureParts {
         // Reject out-of-range recovery ids instead of panicking.
         let recid = RecoveryId::from_byte(v).ok_or(EvmError::InvalidSignature)?;
         let sig = Signature::from_scalars(r, s).map_err(|_| EvmError::InvalidSignature)?;
+        // `normalize_s` returns `Some` only for high-`s` signatures.
+        if sig.normalize_s().is_some() {
+            return Err(EvmError::InvalidSignature);
+        }
         let _ = recid;
         Ok(Self { r, s, v })
     }
@@ -305,5 +310,84 @@ mod tests {
         let mut sig = [0u8; 65];
         sig[64] = 27;
         assert_eq!(recover_address(&digest, &sig), Err(EvmError::InvalidSignature));
+    }
+
+    /// secp256k1 group order `n` as big-endian bytes.
+    const ORDER_HEX: &str = "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141";
+    /// `n / 2` (the EIP-2 low-`s` boundary) as big-endian bytes.
+    const HALF_ORDER_HEX: &str = "7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0";
+
+    fn bytes32(hex_str: &str) -> [u8; 32] {
+        hex::decode(hex_str).unwrap().try_into().unwrap()
+    }
+
+    fn sig_with(r: [u8; 32], s: [u8; 32], v: u8) -> [u8; 65] {
+        let mut out = [0u8; 65];
+        out[..32].copy_from_slice(&r);
+        out[32..64].copy_from_slice(&s);
+        out[64] = v;
+        out
+    }
+
+    fn test_signer() -> EvmSigner {
+        // Public test vector: secret scalar 1.
+        let mut secret = [0u8; 32];
+        secret[31] = 1;
+        EvmSigner::from_bytes(&secret).unwrap()
+    }
+
+    #[test]
+    fn recover_address_round_trips_low_s_signature() {
+        let signer = test_signer();
+        let digest = [0x11u8; 32];
+        let sig = signer.sign_digest_bytes(&digest).unwrap();
+        assert_eq!(recover_address(&digest, &sig).unwrap(), signer.address());
+    }
+
+    #[test]
+    fn recover_address_rejects_high_s_signature() {
+        let signer = test_signer();
+        let digest = [0x11u8; 32];
+        let parts = signer.sign_digest(&digest).unwrap();
+        // Negate `s` to get the malleated high-`s` twin with flipped recovery id.
+        use k256::elliptic_curve::PrimeField;
+        let s = Option::<k256::Scalar>::from(k256::Scalar::from_repr(parts.s.into())).unwrap();
+        let high_s: [u8; 32] = (-s).to_bytes().into();
+        let sig = sig_with(parts.r, high_s, parts.v ^ 1);
+        assert_eq!(recover_address(&digest, &sig), Err(EvmError::InvalidSignature));
+    }
+
+    #[test]
+    fn from_bytes_accepts_s_at_low_s_boundary() {
+        let sig = sig_with([1u8; 32], bytes32(HALF_ORDER_HEX), 0);
+        assert!(SignatureParts::from_bytes(&sig).is_ok());
+    }
+
+    #[test]
+    fn from_bytes_rejects_s_just_above_low_s_boundary() {
+        let mut s = bytes32(HALF_ORDER_HEX);
+        s[31] += 1;
+        let sig = sig_with([1u8; 32], s, 0);
+        assert_eq!(SignatureParts::from_bytes(&sig), Err(EvmError::InvalidSignature));
+    }
+
+    #[test]
+    fn from_bytes_rejects_zero_and_out_of_range_scalars() {
+        let one = sig_with([1u8; 32], [1u8; 32], 0);
+        let zero = [0u8; 32];
+        let order = bytes32(ORDER_HEX);
+        assert_eq!(
+            SignatureParts::from_bytes(&sig_with(zero, [1u8; 32], 0)),
+            Err(EvmError::InvalidSignature)
+        );
+        assert_eq!(
+            SignatureParts::from_bytes(&sig_with([1u8; 32], zero, 0)),
+            Err(EvmError::InvalidSignature)
+        );
+        assert_eq!(
+            SignatureParts::from_bytes(&sig_with(order, [1u8; 32], 0)),
+            Err(EvmError::InvalidSignature)
+        );
+        assert!(SignatureParts::from_bytes(&one).is_ok());
     }
 }
