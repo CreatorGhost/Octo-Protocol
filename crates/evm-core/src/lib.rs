@@ -60,12 +60,14 @@
 
 pub mod address;
 pub mod adapter;
+pub mod chain;
 pub mod derive;
 pub mod error;
 pub mod signer;
 
 pub use address::{encode_address, validate_address, Address};
 pub use adapter::EvmAdapter;
+pub use chain::{ChainConfigError, EvmChainConfig};
 pub use derive::{derive_signing_key, evm_derivation_path};
 pub use error::EvmCoreError;
 pub use signer::{recover_address, sign_digest, EvmSignature, Signer};

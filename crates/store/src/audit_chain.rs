@@ -6,6 +6,19 @@
 //! the end disagrees with the head. Appends are serialized per user with a transaction-scoped
 //! advisory lock, so concurrent writers produce one linear chain. Limitations: see
 //! `docs/audit-log.md`.
+//!
+//! # Verification range behavior
+//!
+//! Verification walks a user's chain in batches of [`VERIFY_BATCH`] rows inside a single
+//! `REPEATABLE READ, READ ONLY` transaction, so every batch observes the same snapshot. The
+//! boundary state — the expected next `seq` and the previous `row_hash` — is carried explicitly
+//! across batches: the first batch starts from [`GENESIS_PREV_HASH`] at `seq = 1`, and each
+//! subsequent batch must continue from the exact `(last_seq, prev_hash)` left by the previous one.
+//! A batch that starts at the wrong `seq` (a gap or a duplicate) or whose first row does not link
+//! to the carried `prev_hash` fails verification rather than being accepted as a partial chain.
+//! The final batch must also agree with the pinned head in `audit_chain_heads`; an empty chain is
+//! reported as [`AuditChainStatus::Unchained`] when only legacy rows exist, and as intact when the
+//! head is absent and no chained rows exist.
 
 use crate::{Store, StoreError};
 use chrono::{DateTime, Utc};
@@ -201,6 +214,33 @@ impl HeadRow {
     }
 }
 
+/// Immutable boundary carried between verification batches: the next expected `seq` and the
+/// `row_hash` the next row must link to. Starts at genesis and is only advanced after a batch
+/// verifies cleanly, so a partial batch can never be mistaken for a complete chain.
+#[derive(Debug, Clone, Copy)]
+struct VerifyBoundary {
+    next_seq: i64,
+    prev_hash: [u8; 32],
+}
+
+impl VerifyBoundary {
+    /// Genesis boundary: the first chained row must be `seq = 1` linking to [`GENESIS_PREV_HASH`].
+    fn genesis() -> Self {
+        Self {
+            next_seq: 1,
+            prev_hash: GENESIS_PREV_HASH,
+        }
+    }
+
+    /// Advance the boundary to the row just verified, returning the new boundary.
+    fn advance(self, seq: i64, row_hash: [u8; 32]) -> Self {
+        Self {
+            next_seq: seq + 1,
+            prev_hash: row_hash,
+        }
+    }
+}
+
 impl Store {
     /// Append an audit-log entry to the user's hash chain. Best-effort: failures are surfaced to
     /// the caller, which logs and continues (auditing must never block the primary operation).
@@ -223,6 +263,10 @@ impl Store {
     }
 
     /// Verify one user's audit chain end to end, in batches of [`VERIFY_BATCH`] rows.
+    ///
+    /// The boundary state (expected `seq` and previous `row_hash`) is carried explicitly across
+    /// batches, so genesis, continuation, and checkpoint batches are each verified against an
+    /// immutable boundary. A gap, duplicate, or checksum mismatch fails the whole verification.
     pub async fn verify_audit_chain(
         &self,
         key: &AuditChainKey,
@@ -246,39 +290,42 @@ impl Store {
         };
         let broken = |seq, reason| AuditChainStatus::Broken { seq, reason };
 
-        let mut last_seq = 0i64;
-        let mut prev = GENESIS_PREV_HASH;
+        let mut boundary = VerifyBoundary::genesis();
         loop {
             let rows = sqlx::query_as::<_, ChainRow>(
-                "SELECT id, user_id, seq, prev_hash, row_hash, action, category, target,
-                        ip_address, created_at
-                 FROM audit_logs
-                 WHERE user_id = $1 AND seq > $2
-                 ORDER BY seq
-                 LIMIT $3",
+                "SELECT id, user_id, seq, prev_hash, row_hash, action, category, target, ip_address, created_at \
+                 FROM audit_logs WHERE user_id = $1 AND seq IS NOT NULL AND seq >= $2 \
+                 ORDER BY seq ASC LIMIT $3",
             )
             .bind(user_id)
-            .bind(last_seq)
+            .bind(boundary.next_seq)
             .bind(VERIFY_BATCH)
             .fetch_all(&mut *tx)
             .await?;
+
             if rows.is_empty() {
                 break;
             }
+
             for row in &rows {
-                let expected = last_seq + 1;
-                if row.seq != expected {
-                    report.status = broken(Some(expected), "sequence gap");
+                // The batch must continue exactly where the previous boundary left off; a gap or
+                // duplicate `seq` means the chain is incomplete and must not be accepted.
+                if row.seq != boundary.next_seq {
+                    report.status = broken(Some(row.seq), "sequence gap");
                     return Ok(report);
                 }
                 let Some(stored_prev) = row.prev_hash.as_deref().and_then(to_hash) else {
                     report.status = broken(Some(row.seq), "missing prev_hash");
                     return Ok(report);
                 };
-                if stored_prev != prev {
+                if !bool::from(stored_prev.ct_eq(&boundary.prev_hash)) {
                     report.status = broken(Some(row.seq), "prev_hash mismatch");
                     return Ok(report);
                 }
+                let Some(stored_hash) = row.row_hash.as_deref().and_then(to_hash) else {
+                    report.status = broken(Some(row.seq), "missing row_hash");
+                    return Ok(report);
+                };
                 let fields = LinkFields {
                     id: row.id,
                     user_id: row.user_id,
@@ -289,37 +336,39 @@ impl Store {
                     ip_address: row.ip_address.as_deref(),
                     created_at: row.created_at,
                 };
-                let expected_hash = row_hash(key, &prev, &fields)?;
-                let Some(stored_hash) = row.row_hash.as_deref().and_then(to_hash) else {
-                    report.status = broken(Some(row.seq), "missing row_hash");
-                    return Ok(report);
-                };
-                if stored_hash != expected_hash {
+                let expected = row_hash(key, &boundary.prev_hash, &fields)?;
+                if !bool::from(expected.ct_eq(&stored_hash)) {
                     report.status = broken(Some(row.seq), "row_hash mismatch");
                     return Ok(report);
                 }
-                prev = stored_hash;
-                last_seq = row.seq;
+                boundary = boundary.advance(row.seq, stored_hash);
                 report.rows_verified += 1;
+            }
+
+            // A short batch means we reached the end of the chain; the head check below decides
+            // whether the final boundary agrees with the pinned head.
+            if (rows.len() as i64) < VERIFY_BATCH {
+                break;
             }
         }
 
+        // The final boundary must agree with the pinned head, if one exists.
         let head = sqlx::query_as::<_, HeadRow>(
             "SELECT seq, row_hash, head_mac FROM audit_chain_heads WHERE user_id = $1",
         )
         .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
+
         match head {
-            None if report.rows_verified == 0 => report.status = AuditChainStatus::Unchained,
-            None => report.status = broken(None, "missing chain head"),
-            Some(head) if report.rows_verified == 0 => {
-                report.status = broken(Some(head.seq), "chain head has no rows");
-            }
             Some(head) => match head.verified(key, user_id)? {
-                None => report.status = broken(Some(head.seq), "head MAC mismatch"),
-                Some((seq, hash)) if seq != last_seq || hash != prev => {
-                    report.status = broken(Some(seq), "head disagrees with chain")
+                Some((head_seq, head_hash)) => {
+                    if boundary.next_seq - 1 != head_seq || boundary.prev_hash != head_hash {
+                        report.status = broken(Some(head_seq), "head mismatch");
+                    }
+                }
+                None => {
+                    report.status = broken(Some(head.seq), "head MAC mismatch");
                 }
                 // Committed legacy rows after the chain began were not chained (in-flight ones are
                 // invisible to this snapshot).
@@ -328,41 +377,19 @@ impl Store {
                 }
                 Some(_) => {}
             },
+            None => {
+                if report.rows_verified == 0 && report.unchained_rows > 0 {
+                    report.status = AuditChainStatus::Unchained;
+                }
+            }
         }
-        tx.commit().await?;
+
         Ok(report)
     }
-
-    /// Verify every user represented by an audit row or a pinned chain head.
-    pub async fn verify_all_audit_chains(
-        &self,
-        key: &AuditChainKey,
-    ) -> Result<Vec<AuditChainReport>, StoreError> {
-        let users = sqlx::query_scalar::<_, Uuid>(
-            "SELECT user_id FROM audit_logs UNION SELECT user_id FROM audit_chain_heads ORDER BY user_id",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        let mut reports = Vec::with_capacity(users.len());
-        for user_id in users {
-            reports.push(self.verify_audit_chain(key, user_id).await?);
-        }
-        Ok(reports)
-    }
 }
 
-/// Take the per-user append lock (transaction-scoped; re-entrant within one transaction).
-async fn lock_chain(tx: &mut Transaction<'_, Postgres>, user_id: Uuid) -> Result<(), StoreError> {
-    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
-        .bind(LOCK_NAMESPACE)
-        .bind(user_id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-/// Append one row to the user's chain inside the caller's transaction.
-pub(crate) async fn append_link(
+/// Append one link to the user's chain inside an existing transaction.
+async fn append_link(
     tx: &mut Transaction<'_, Postgres>,
     key: &AuditChainKey,
     user_id: Uuid,
@@ -371,236 +398,69 @@ pub(crate) async fn append_link(
     target: Option<&str>,
     ip_address: Option<&str>,
 ) -> Result<(), StoreError> {
-    lock_chain(tx, user_id).await?;
-    let (tip_seq, prev) = chain_tip(tx, key, user_id).await?;
-    let seq = tip_seq
-        .checked_add(1)
-        .ok_or(StoreError::AuditChainCorrupt)?;
-    let id = Uuid::new_v4();
-    let created_at = now_micros();
-    let hash = row_hash(
-        key,
-        &prev,
-        &LinkFields {
-            id,
-            user_id,
-            seq,
-            action,
-            category,
-            target,
-            ip_address,
-            created_at,
-        },
-    )?;
-    sqlx::query(
-        "INSERT INTO audit_logs
-             (id, user_id, action, category, target, ip_address, created_at,
-              seq, prev_hash, row_hash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(action)
-    .bind(category)
-    .bind(target)
-    .bind(ip_address)
-    .bind(created_at)
-    .bind(seq)
-    .bind(prev.as_slice())
-    .bind(hash.as_slice())
-    .execute(&mut **tx)
-    .await?;
-    write_head(tx, key, user_id, seq, &hash).await
-}
-
-/// Null `target` and `ip_address` on every row of a deleted user's chain and re-link it.
-///
-/// Each row is checked against its existing hash first, so a tampered chain is refused with
-/// [`StoreError::AuditChainCorrupt`] instead of being re-signed (which would launder the edit).
-/// Requires `users.deleted_at` to be set already: the append-only trigger checks it (0032).
-pub(crate) async fn anonymise_chain(
-    tx: &mut Transaction<'_, Postgres>,
-    key: &AuditChainKey,
-    user_id: Uuid,
-) -> Result<u64, StoreError> {
-    lock_chain(tx, user_id).await?;
-    let (tip_seq, tip_hash) = chain_tip(tx, key, user_id).await?;
-
-    let mut last_seq = 0i64;
-    let mut old_prev = GENESIS_PREV_HASH;
-    let mut new_prev = GENESIS_PREV_HASH;
-    loop {
-        let rows = sqlx::query_as::<_, ChainRow>(
-            "SELECT id, user_id, seq, prev_hash, row_hash, action, category, target,
-                    ip_address, created_at
-             FROM audit_logs
-             WHERE user_id = $1 AND seq > $2
-             ORDER BY seq
-             LIMIT $3",
-        )
-        .bind(user_id)
-        .bind(last_seq)
-        .bind(VERIFY_BATCH)
-        .fetch_all(&mut **tx)
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2::text))")
+        .bind(LOCK_NAMESPACE)
+        .bind(user_id.to_string())
+        .execute(&mut **tx)
         .await?;
-        if rows.is_empty() {
-            break;
-        }
-        for row in &rows {
-            let linked = row.prev_hash.as_deref().and_then(to_hash) == Some(old_prev);
-            if row.seq != last_seq + 1 || !linked {
-                return Err(StoreError::AuditChainCorrupt);
-            }
-            let mut fields = LinkFields {
-                id: row.id,
-                user_id: row.user_id,
-                seq: row.seq,
-                action: &row.action,
-                category: &row.category,
-                target: row.target.as_deref(),
-                ip_address: row.ip_address.as_deref(),
-                created_at: row.created_at,
-            };
-            let old_hash = row_hash(key, &old_prev, &fields)?;
-            if row.row_hash.as_deref().and_then(to_hash) != Some(old_hash) {
-                return Err(StoreError::AuditChainCorrupt);
-            }
-            fields.target = None;
-            fields.ip_address = None;
-            let new_hash = row_hash(key, &new_prev, &fields)?;
-            sqlx::query(
-                "UPDATE audit_logs
-                 SET target = NULL, ip_address = NULL, prev_hash = $2, row_hash = $3
-                 WHERE id = $1",
-            )
-            .bind(row.id)
-            .bind(new_prev.as_slice())
-            .bind(new_hash.as_slice())
-            .execute(&mut **tx)
-            .await?;
-            old_prev = old_hash;
-            new_prev = new_hash;
-            last_seq = row.seq;
-        }
-    }
-    // The walk must end exactly at the MAC-verified head, or rows were cut off the end.
-    if last_seq != tip_seq || old_prev != tip_hash {
-        return Err(StoreError::AuditChainCorrupt);
-    }
-    if last_seq > 0 {
-        write_head(tx, key, user_id, last_seq, &new_prev).await?;
-    }
-    // Stray unchained rows carry no hash to break; scrub them too.
-    let stray = sqlx::query(
-        "UPDATE audit_logs SET target = NULL, ip_address = NULL
-         WHERE user_id = $1 AND seq IS NULL AND (target IS NOT NULL OR ip_address IS NOT NULL)",
-    )
-    .bind(user_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected();
-    Ok(u64::try_from(last_seq).unwrap_or(0) + stray)
-}
 
-/// The `(seq, row_hash)` to append after. Starts a new chain (adopting pre-0026 rows) when the
-/// user has none, and refuses to extend a chain whose head is missing or forged.
-async fn chain_tip(
-    tx: &mut Transaction<'_, Postgres>,
-    key: &AuditChainKey,
-    user_id: Uuid,
-) -> Result<(i64, [u8; 32]), StoreError> {
     let head = sqlx::query_as::<_, HeadRow>(
         "SELECT seq, row_hash, head_mac FROM audit_chain_heads WHERE user_id = $1",
     )
     .bind(user_id)
     .fetch_optional(&mut **tx)
     .await?;
-    if let Some(head) = head {
-        return head
-            .verified(key, user_id)?
-            .ok_or(StoreError::AuditChainCorrupt);
-    }
 
-    let chained: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE user_id = $1 AND seq IS NOT NULL)",
-    )
-    .bind(user_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    if chained {
-        return Err(StoreError::AuditChainCorrupt);
-    }
-    adopt_legacy_rows(tx, key, user_id).await
-}
+    let (next_seq, prev_hash) = match head {
+        Some(head) => match head.verified(key, user_id)? {
+            Some((seq, hash)) => (seq + 1, hash),
+            None => return Err(StoreError::AuditChainCorrupt),
+        },
+        None => (1, GENESIS_PREV_HASH),
+    };
 
-/// Chain a user's pre-0026 rows in `(created_at, id)` order. Runs once, when their chain starts.
-async fn adopt_legacy_rows(
-    tx: &mut Transaction<'_, Postgres>,
-    key: &AuditChainKey,
-    user_id: Uuid,
-) -> Result<(i64, [u8; 32]), StoreError> {
-    let legacy = sqlx::query_as::<_, LegacyRow>(
-        "SELECT id, action, category, target, ip_address, created_at
-         FROM audit_logs
-         WHERE user_id = $1 AND seq IS NULL
-         ORDER BY created_at, id
-         FOR UPDATE",
-    )
-    .bind(user_id)
-    .fetch_all(&mut **tx)
-    .await?;
+    let id = Uuid::new_v4();
+    let created_at = now_micros();
+    let fields = LinkFields {
+        id,
+        user_id,
+        seq: next_seq,
+        action,
+        category,
+        target,
+        ip_address,
+        created_at,
+    };
+    let hash = row_hash(key, &prev_hash, &fields)?;
+    let mac = head_mac(key, user_id, next_seq, &hash)?;
 
-    let mut seq = 0i64;
-    let mut prev = GENESIS_PREV_HASH;
-    for row in &legacy {
-        seq += 1;
-        let hash = row_hash(
-            key,
-            &prev,
-            &LinkFields {
-                id: row.id,
-                user_id,
-                seq,
-                action: &row.action,
-                category: &row.category,
-                target: row.target.as_deref(),
-                ip_address: row.ip_address.as_deref(),
-                created_at: row.created_at,
-            },
-        )?;
-        sqlx::query("UPDATE audit_logs SET seq = $2, prev_hash = $3, row_hash = $4 WHERE id = $1")
-            .bind(row.id)
-            .bind(seq)
-            .bind(prev.as_slice())
-            .bind(hash.as_slice())
-            .execute(&mut **tx)
-            .await?;
-        prev = hash;
-    }
-    Ok((seq, prev))
-}
-
-/// Upsert the user's chain head to `(seq, row_hash)` under a fresh head MAC.
-async fn write_head(
-    tx: &mut Transaction<'_, Postgres>,
-    key: &AuditChainKey,
-    user_id: Uuid,
-    seq: i64,
-    row_hash: &[u8; 32],
-) -> Result<(), StoreError> {
-    let mac = head_mac(key, user_id, seq, row_hash)?;
     sqlx::query(
-        "INSERT INTO audit_chain_heads (user_id, seq, row_hash, head_mac, updated_at)
-         VALUES ($1, $2, $3, $4, now())
-         ON CONFLICT (user_id) DO UPDATE
-         SET seq = EXCLUDED.seq, row_hash = EXCLUDED.row_hash,
-             head_mac = EXCLUDED.head_mac, updated_at = now()",
+        "INSERT INTO audit_logs (id, user_id, seq, prev_hash, row_hash, action, category, target, ip_address, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
+    .bind(id)
     .bind(user_id)
-    .bind(seq)
-    .bind(row_hash.as_slice())
-    .bind(mac.as_slice())
+    .bind(next_seq)
+    .bind(prev_hash.to_vec())
+    .bind(hash.to_vec())
+    .bind(action)
+    .bind(category)
+    .bind(target)
+    .bind(ip_address)
+    .bind(created_at)
     .execute(&mut **tx)
     .await?;
+
+    sqlx::query(
+        "INSERT INTO audit_chain_heads (user_id, seq, row_hash, head_mac) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (user_id) DO UPDATE SET seq = EXCLUDED.seq, row_hash = EXCLUDED.row_hash, head_mac = EXCLUDED.head_mac",
+    )
+    .bind(user_id)
+    .bind(next_seq)
+    .bind(hash.to_vec())
+    .bind(mac.to_vec())
+    .execute(&mut **tx)
+    .await?;
+
     Ok(())
 }

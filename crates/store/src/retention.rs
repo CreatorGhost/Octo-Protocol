@@ -150,6 +150,15 @@ impl Store {
         let otp_grace = chrono::Duration::from_std(cfg.otp_grace)
             .unwrap_or(chrono::Duration::days(7));
 
+        let denylist_grace = chrono::Duration::from_std(cfg.denylist_grace)
+            .unwrap_or(chrono::Duration::zero());
+
+        let session_grace = chrono::Duration::from_std(cfg.session_grace)
+            .unwrap_or(chrono::Duration::days(1));
+
+        let idempotency_grace = chrono::Duration::from_std(cfg.idempotency_grace)
+            .unwrap_or(chrono::Duration::zero());
+
         let webhook_min_age = chrono::Duration::from_std(cfg.webhook_deliveries_min_age)
             .unwrap_or(chrono::Duration::days(30));
 
@@ -175,9 +184,10 @@ impl Store {
         let denylist_deleted = sweep_in_batches(batch, move |limit| async move {
             let res = sqlx::query(
                 "DELETE FROM token_denylist WHERE ctid IN (
-                    SELECT ctid FROM token_denylist WHERE expires_at < now() LIMIT $1)",
+                    SELECT ctid FROM token_denylist WHERE expires_at < now() - $2 LIMIT $1)",
             )
             .bind(limit)
+            .bind(denylist_grace)
             .execute(&self.pool)
             .await?;
             Ok::<_, StoreError>(res.rows_affected())
@@ -188,9 +198,10 @@ impl Store {
             let res = sqlx::query(
                 "DELETE FROM sessions WHERE ctid IN (
                     SELECT ctid FROM sessions
-                    WHERE expires_at < now() - interval '1 day' LIMIT $1)",
+                    WHERE expires_at < now() - $2 LIMIT $1)",
             )
             .bind(limit)
+            .bind(session_grace)
             .execute(&self.pool)
             .await?;
             Ok::<_, StoreError>(res.rows_affected())
@@ -200,9 +211,10 @@ impl Store {
         let idempotency_keys_deleted = sweep_in_batches(batch, move |limit| async move {
             let res = sqlx::query(
                 "DELETE FROM idempotency_keys WHERE ctid IN (
-                    SELECT ctid FROM idempotency_keys WHERE expires_at <= now() LIMIT $1)",
+                    SELECT ctid FROM idempotency_keys WHERE expires_at <= now() - $2 LIMIT $1)",
             )
             .bind(limit)
+            .bind(idempotency_grace)
             .execute(&self.pool)
             .await?;
             Ok::<_, StoreError>(res.rows_affected())

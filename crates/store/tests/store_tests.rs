@@ -1741,6 +1741,119 @@ async fn idempotency_key_claims_replays_and_rejects_mismatches() {
     );
 }
 
+/// Fire one claim per entry of `hashes` at one key at once, each on its own pooled connection.
+async fn race_idempotency_claims(
+    store: &Store,
+    wallet_id: Uuid,
+    scope: &'static str,
+    key: &str,
+    hashes: &[&'static str],
+) -> Vec<(&'static str, IdempotencyClaim)> {
+    let handles: Vec<_> = hashes
+        .iter()
+        .map(|&hash| {
+            let store = store.clone();
+            let key = key.to_string();
+            tokio::spawn(async move {
+                let claim = store
+                    .claim_idempotency_key(wallet_id, scope, &key, hash)
+                    .await
+                    .expect("concurrent claim must not return Err");
+                (hash, claim)
+            })
+        })
+        .collect();
+    futures::future::join_all(handles)
+        .await
+        .into_iter()
+        .map(|r| r.expect("task panicked"))
+        .collect()
+}
+
+/// Simultaneous retries of one request run the operation exactly once; the rest replay or wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_idempotent_retries_admit_exactly_one_side_effect() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
+
+    let results = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-a"; 20]).await;
+    let winners = results.iter().filter(|(_, c)| *c == IdempotencyClaim::Claimed).count();
+    assert_eq!(winners, 1, "exactly one retry may run the create; got {winners}");
+    for (_, claim) in &results {
+        let runs_or_waits =
+            matches!(claim, IdempotencyClaim::Claimed | IdempotencyClaim::InProgress);
+        assert!(runs_or_waits, "losing retries must wait, not run: {claim:?}");
+    }
+
+    // After completion, every concurrent retry replays the stored response.
+    let response = serde_json::json!({ "id": "link-1" });
+    store.complete_idempotency_key(wallet_id, scope, &key, 201, &response).await.unwrap();
+    let replays = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-a"; 20]).await;
+    for (_, claim) in replays {
+        let expected = IdempotencyClaim::Replay { status_code: 201, response: response.clone() };
+        assert_eq!(claim, expected);
+    }
+
+    // A concurrent retry with a different body is rejected, never replayed or re-run.
+    let conflicts = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-b"; 10]).await;
+    for (_, claim) in conflicts {
+        assert_eq!(claim, IdempotencyClaim::Mismatch);
+    }
+}
+
+/// Racing requests with different bodies on one key admit one body and reject all the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_payload_conflicts_are_rejected_not_run() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
+
+    let mut hashes = vec!["hash-a"; 10];
+    hashes.extend(vec!["hash-b"; 10]);
+    let results = race_idempotency_claims(&store, wallet_id, scope, &key, &hashes).await;
+
+    let winners: Vec<_> =
+        results.iter().filter(|(_, c)| *c == IdempotencyClaim::Claimed).collect();
+    assert_eq!(winners.len(), 1, "exactly one request may claim the key; got {}", winners.len());
+    let winning_hash = winners[0].0;
+
+    for (hash, claim) in &results {
+        let expected = if *hash == winning_hash {
+            IdempotencyClaim::InProgress
+        } else {
+            IdempotencyClaim::Mismatch
+        };
+        assert_eq!(*claim, expected, "unexpected claim for {hash}");
+    }
+}
+
+/// Racing requests that reclaim an expired key still admit exactly one new side effect.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_expired_key_takeover_admits_exactly_one_request() {
+    let Some(store) = store().await else { return };
+    let wallet_id = fresh_wallet(&store).await;
+    let scope = "payment_link.create";
+    let key = format!("key-{}", Uuid::new_v4().simple());
+
+    assert_eq!(
+        store.claim_idempotency_key(wallet_id, scope, &key, "hash-a").await.unwrap(),
+        IdempotencyClaim::Claimed
+    );
+    sqlx::query("UPDATE idempotency_keys SET expires_at = now() - interval '1 second' WHERE wallet_id = $1 AND key = $2")
+        .bind(wallet_id)
+        .bind(&key)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let results = race_idempotency_claims(&store, wallet_id, scope, &key, &["hash-b"; 20]).await;
+    let winners = results.iter().filter(|(_, c)| *c == IdempotencyClaim::Claimed).count();
+    assert_eq!(winners, 1, "exactly one retry may take over the expired key; got {winners}");
+}
+
 // ---------------------------------------------------------------------------
 // #491 — Concurrent deposit insert dedup across pool connections
 // ---------------------------------------------------------------------------
