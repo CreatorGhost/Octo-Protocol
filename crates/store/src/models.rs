@@ -188,6 +188,24 @@ pub struct WebhookDeliveryHealth {
     pub last_successful_delivery_at: Option<DateTime<Utc>>,
 }
 
+/// Aggregate delivery counts for one webhook endpoint over its most recent deliveries.
+///
+/// Built from a bounded window (the newest N delivery rows) and carries counts and timestamps
+/// only — never payloads, response bodies or URLs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow)]
+pub struct WebhookEndpointHealthSummary {
+    /// Deliveries in the window (at most the requested limit).
+    pub sampled: i64,
+    pub delivered: i64,
+    pub failed: i64,
+    pub dead: i64,
+    pub pending: i64,
+    /// Creation time of the newest delivery in the window.
+    pub last_delivery_at: Option<DateTime<Utc>>,
+    /// Latest time a delivery in the window reached `delivered`; `None` if none did.
+    pub last_successful_delivery_at: Option<DateTime<Utc>>,
+}
+
 /// An audit-log entry (append-only record of account activity).
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct AuditLog {

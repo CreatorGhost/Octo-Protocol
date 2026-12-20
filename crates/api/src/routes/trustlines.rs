@@ -72,7 +72,8 @@ pub async fn add_trustline(
                 WalletError::ReservedNativeAssetCode => {
                     "asset_code must not be the native asset XLM"
                 }
-                WalletError::InvalidLimit => "limit_stroops must be >= 0",
+                // `validate_change_trust` reports a negative limit as `InvalidAmount`.
+                WalletError::InvalidAmount => "limit_stroops must be >= 0",
                 // Any other variant is unrelated to this request; don't leak internals.
                 _ => "invalid trustline request",
             }

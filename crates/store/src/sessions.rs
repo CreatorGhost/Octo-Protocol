@@ -61,6 +61,10 @@ impl Store {
     /// `session_epoch`, the token hash is not deny-listed, and (for tokens that carry one) the
     /// session is live. Also bumps the session's `last_seen_at`, at most once a minute; this
     /// activity timestamp never changes the absolute `expires_at`.
+    ///
+    /// A token whose `session_epoch` predates the user's current epoch is treated exactly like a
+    /// revoked credential: the check returns `false` and any stale session row is revoked so it
+    /// no longer appears as live.
     pub async fn is_session_valid(
         &self,
         token_hash: &str,
@@ -74,6 +78,15 @@ impl Store {
                 UPDATE sessions SET last_seen_at = now()
                 WHERE id = $4 AND user_id = $2 AND revoked_at IS NULL
                   AND last_seen_at < now() - interval '60 seconds'
+                RETURNING 1
+            ),
+            stale AS (
+                UPDATE sessions SET revoked_at = now()
+                WHERE id = $4 AND user_id = $2 AND revoked_at IS NULL
+                  AND EXISTS (
+                      SELECT 1 FROM users
+                      WHERE id = $2 AND session_epoch <> $3 AND deleted_at IS NULL
+                  )
                 RETURNING 1
             )
             SELECT EXISTS (
@@ -98,7 +111,24 @@ impl Store {
     }
 
     /// A user's live (unrevoked, unexpired) sessions, most recently used first. Capped at 100.
+    ///
+    /// Sessions created before the user's current `session_epoch` are revoked first so stale
+    /// rows are never reported as live.
     pub async fn list_active_sessions(&self, user_id: Uuid) -> Result<Vec<Session>, StoreError> {
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = now()
+             WHERE user_id = $1 AND revoked_at IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM users
+                   WHERE id = $1 AND session_epoch > 0 AND deleted_at IS NULL
+               )
+               AND created_at < (
+                   SELECT updated_at FROM users WHERE id = $1
+               )",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
         let query = format!(
             "SELECT {SESSION_COLUMNS} FROM sessions
              WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
@@ -154,7 +184,16 @@ impl Store {
 
     /// Delete sessions that expired more than a day ago (kept briefly for incident review).
     pub async fn purge_expired_sessions(&self) -> Result<u64, StoreError> {
-        let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now() - interval '1 day'")
+        self.purge_expired_sessions_older_than(chrono::Duration::days(1)).await
+    }
+
+    /// Delete sessions whose `expires_at` is more than `grace` in the past.
+    pub async fn purge_expired_sessions_older_than(
+        &self,
+        grace: chrono::Duration,
+    ) -> Result<u64, StoreError> {
+        let res = sqlx::query("DELETE FROM sessions WHERE expires_at < now() - $1")
+            .bind(grace)
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())

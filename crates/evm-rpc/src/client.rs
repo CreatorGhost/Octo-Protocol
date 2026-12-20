@@ -227,6 +227,76 @@ pub struct CallRequest {
     pub data: Option<String>,
 }
 
+/// A validated block selector for state reads (`eth_getCode` and friends).
+///
+/// Either one of the named tags the JSON-RPC spec defines (`latest`, `earliest`, `pending`, plus
+/// the post-merge `safe` and `finalized`) or a block number. Building one through
+/// [`BlockTag::parse`] means a malformed selector is rejected before any request is sent, instead
+/// of being forwarded to the provider as an opaque string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockTag {
+    /// The most recent block.
+    Latest,
+    /// The genesis block.
+    Earliest,
+    /// The pending state.
+    Pending,
+    /// The latest block considered safe by the chain's fork-choice rule.
+    Safe,
+    /// The latest finalized block.
+    Finalized,
+    /// A specific block number.
+    Number(u64),
+}
+
+impl BlockTag {
+    /// Parse a block selector: a lowercase named tag, or a `0x`-prefixed quantity with no leading
+    /// zeros (`0x0`, `0x1a`) that fits in a `u64`.
+    pub fn parse(s: &str) -> Result<Self, EvmRpcError> {
+        match s {
+            "latest" => return Ok(BlockTag::Latest),
+            "earliest" => return Ok(BlockTag::Earliest),
+            "pending" => return Ok(BlockTag::Pending),
+            "safe" => return Ok(BlockTag::Safe),
+            "finalized" => return Ok(BlockTag::Finalized),
+            _ => {}
+        }
+        let digits = s
+            .strip_prefix("0x")
+            .ok_or_else(|| EvmRpcError::InvalidHex("invalid block tag".into()))?;
+        let canonical = !digits.is_empty()
+            && digits.len() <= 16
+            && digits.bytes().all(|b| b.is_ascii_hexdigit())
+            && (digits == "0" || !digits.starts_with('0'));
+        if !canonical {
+            return Err(EvmRpcError::InvalidHex("invalid block number".into()));
+        }
+        u64::from_str_radix(digits, 16)
+            .map(BlockTag::Number)
+            .map_err(|_| EvmRpcError::InvalidHex("invalid block number".into()))
+    }
+
+    /// The JSON-RPC parameter for this selector (block numbers as `0x`-prefixed hex quantities).
+    pub fn as_param(&self) -> String {
+        match self {
+            BlockTag::Latest => "latest".to_string(),
+            BlockTag::Earliest => "earliest".to_string(),
+            BlockTag::Pending => "pending".to_string(),
+            BlockTag::Safe => "safe".to_string(),
+            BlockTag::Finalized => "finalized".to_string(),
+            BlockTag::Number(n) => format!("{n:#x}"),
+        }
+    }
+}
+
+impl std::str::FromStr for BlockTag {
+    type Err = EvmRpcError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        BlockTag::parse(s)
+    }
+}
+
 /// The typed EVM JSON-RPC client.
 ///
 /// Construct one per configured chain. The URL is held privately and never
@@ -468,6 +538,30 @@ impl EvmRpcClient {
         parse_u256_value(&v)
     }
 
+    /// `eth_getCode` — the deployed bytecode at `address` as of `block`.
+    ///
+    /// `address` must be a `0x`-prefixed 20-byte hex address (checked before any request is
+    /// sent). The read goes through the same retry and circuit-breaker policy as every other read.
+    /// The provider's answer is validated as `0x`-prefixed, even-length hex and decoded to bytes;
+    /// an account with no code (an EOA, or a not-yet-deployed address) returns an empty `Vec`.
+    /// Anything else is [`EvmRpcError::InvalidHex`], and the offending bytecode is never echoed.
+    pub async fn get_code(
+        &self,
+        address: &str,
+        block: &BlockTag,
+    ) -> Result<Vec<u8>, EvmRpcError> {
+        validate_address_param(address)?;
+        let v = self
+            .call_read("eth_getCode", json!([address, block.as_param()]))
+            .await?;
+        match v.as_str() {
+            Some(hex) => decode_hex_bytes(hex),
+            None => Err(EvmRpcError::InvalidHex(
+                "eth_getCode result is not a string".into(),
+            )),
+        }
+    }
+
     /// `eth_call` — returns the raw return data as a hex string.
     pub async fn call(&self, req: &CallRequest, block: &str) -> Result<String, EvmRpcError> {
         let v = self
@@ -630,6 +724,44 @@ async fn read_body_capped(
     Ok(body)
 }
 
+/// Require `address` to be `0x` followed by exactly 40 hex digits (no checksum is enforced).
+fn validate_address_param(address: &str) -> Result<(), EvmRpcError> {
+    let valid = address.len() == 42
+        && address.starts_with("0x")
+        && address.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit);
+    if valid {
+        Ok(())
+    } else {
+        Err(EvmRpcError::InvalidHex(
+            "address must be 0x followed by 40 hex digits".into(),
+        ))
+    }
+}
+
+/// Decode `0x`-prefixed hex data (`"0x"` is empty) into bytes. Rejects a missing prefix, an odd
+/// number of digits and non-hex characters. Error text never includes the input.
+fn decode_hex_bytes(s: &str) -> Result<Vec<u8>, EvmRpcError> {
+    let digits = s
+        .strip_prefix("0x")
+        .ok_or_else(|| EvmRpcError::InvalidHex("hex data missing 0x prefix".into()))?;
+    if digits.len() % 2 != 0 {
+        return Err(EvmRpcError::InvalidHex("hex data has odd length".into()));
+    }
+    let nibble = |b: u8| -> Result<u8, EvmRpcError> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(EvmRpcError::InvalidHex("hex data has a non-hex digit".into())),
+        }
+    };
+    digits
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Ok((nibble(pair[0])? << 4) | nibble(pair[1])?))
+        .collect()
+}
+
 /// Parse a JSON value that should be a `0x`-prefixed hex quantity into `U256`.
 ///
 /// All EVM quantities are hex-encoded strings (`0x`-prefixed, minimal-length).
@@ -711,6 +843,231 @@ mod tests {
         match err {
             EvmRpcError::Revert { data } => assert_eq!(data, "0xdeadbeef"),
             other => panic!("expected revert, got {other:?}"),
+        }
+    }
+
+    // ----- eth_getCode -----------------------------------------------------
+
+    const ADDR: &str = "0x00000000219ab540356cBB839Cbe05303d7705Fa";
+
+    #[test]
+    fn block_tag_parses_every_named_tag() {
+        assert_eq!(BlockTag::parse("latest").unwrap(), BlockTag::Latest);
+        assert_eq!(BlockTag::parse("earliest").unwrap(), BlockTag::Earliest);
+        assert_eq!(BlockTag::parse("pending").unwrap(), BlockTag::Pending);
+        assert_eq!(BlockTag::parse("safe").unwrap(), BlockTag::Safe);
+        assert_eq!(BlockTag::parse("finalized").unwrap(), BlockTag::Finalized);
+    }
+
+    #[test]
+    fn block_tag_parses_canonical_block_numbers() {
+        assert_eq!(BlockTag::parse("0x0").unwrap(), BlockTag::Number(0));
+        assert_eq!(BlockTag::parse("0x1a").unwrap(), BlockTag::Number(26));
+        assert_eq!(BlockTag::parse("0xFF").unwrap(), BlockTag::Number(255));
+        assert_eq!(
+            BlockTag::parse("0xffffffffffffffff").unwrap(),
+            BlockTag::Number(u64::MAX)
+        );
+        assert_eq!("0x10".parse::<BlockTag>().unwrap(), BlockTag::Number(16));
+    }
+
+    #[test]
+    fn block_tag_rejects_malformed_selectors() {
+        for bad in [
+            "",
+            "Latest",
+            "LATEST",
+            "latest ",
+            " latest",
+            "head",
+            "genesis",
+            "26",
+            "0x",
+            "0X1a",
+            "0x01",
+            "0x00",
+            "0x1g",
+            "0x-1",
+            "0x+1",
+            "-1",
+            "0x1 ",
+            "0x10000000000000000",
+            "0x0000000000000000001",
+            "latest\n",
+        ] {
+            assert!(
+                matches!(BlockTag::parse(bad), Err(EvmRpcError::InvalidHex(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_tag_params_round_trip_through_parse() {
+        for tag in [
+            BlockTag::Latest,
+            BlockTag::Earliest,
+            BlockTag::Pending,
+            BlockTag::Safe,
+            BlockTag::Finalized,
+            BlockTag::Number(0),
+            BlockTag::Number(26),
+            BlockTag::Number(u64::MAX),
+        ] {
+            assert_eq!(BlockTag::parse(&tag.as_param()).unwrap(), tag);
+        }
+        assert_eq!(BlockTag::Number(0).as_param(), "0x0");
+        assert_eq!(BlockTag::Number(26).as_param(), "0x1a");
+    }
+
+    #[test]
+    fn address_param_requires_0x_and_40_hex_digits() {
+        assert!(validate_address_param(ADDR).is_ok());
+        assert!(validate_address_param(&ADDR.to_lowercase()).is_ok());
+        let long = format!("{ADDR}00");
+        for bad in [
+            "",
+            "0x",
+            "0x1234",
+            &ADDR[2..],
+            long.as_str(),
+            &ADDR[..41],
+            "0X00000000219ab540356cBB839Cbe05303d7705Fa",
+            "0x00000000219ab540356cBB839Cbe05303d7705Fg",
+            "0x00000000219ab540356cBB839Cbe05303d7705F ",
+            "0x00000000219ab540356cBB839Cbe05303d7705F\u{e9}",
+        ] {
+            assert!(
+                matches!(validate_address_param(bad), Err(EvmRpcError::InvalidHex(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_bytes_decode_valid_bytecode() {
+        assert_eq!(decode_hex_bytes("0x").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_hex_bytes("0x00").unwrap(), vec![0]);
+        assert_eq!(
+            decode_hex_bytes("0x6080604052").unwrap(),
+            vec![0x60, 0x80, 0x60, 0x40, 0x52]
+        );
+        assert_eq!(decode_hex_bytes("0xDEADbeef").unwrap(), vec![0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn hex_bytes_reject_malformed_data_without_echoing_it() {
+        for bad in ["", "6080", "0X6080", "0x608", "0xzz", "0x60 80", "0x60\u{e9}", "0x6080\n"] {
+            match decode_hex_bytes(bad) {
+                Err(EvmRpcError::InvalidHex(message)) => {
+                    assert!(!message.contains(bad) || bad.is_empty(), "{bad:?}");
+                }
+                other => panic!("expected InvalidHex for {bad:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// Spawn a one-route JSON-RPC server that records each request body and answers with
+    /// `result`; returns its URL and the recorded bodies.
+    async fn get_code_server(
+        result: Value,
+    ) -> (String, Arc<std::sync::Mutex<Vec<Value>>>) {
+        use axum::routing::post;
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let state = (seen.clone(), result);
+        let app = axum::Router::new()
+            .route(
+                "/",
+                post(
+                    |axum::extract::State((seen, result)): axum::extract::State<(
+                        Arc<std::sync::Mutex<Vec<Value>>>,
+                        Value,
+                    )>,
+                     body: String| async move {
+                        let request: Value = serde_json::from_str(&body).unwrap();
+                        let id = request["id"].clone();
+                        seen.lock().unwrap().push(request);
+                        json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, seen)
+    }
+
+    fn test_client(url: String) -> EvmRpcClient {
+        EvmRpcClient::with_http(
+            Client::new(),
+            url,
+            RetryPolicy::default(),
+            Arc::new(CircuitBreaker::new(5, Duration::from_secs(30))),
+        )
+    }
+
+    #[tokio::test]
+    async fn get_code_sends_the_address_and_block_param_and_decodes_the_bytecode() {
+        let (url, seen) = get_code_server(json!("0x6080604052")).await;
+
+        let code = test_client(url)
+            .get_code(ADDR, &BlockTag::Number(26))
+            .await
+            .unwrap();
+
+        assert_eq!(code, vec![0x60, 0x80, 0x60, 0x40, 0x52]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["method"], "eth_getCode");
+        assert_eq!(seen[0]["params"], json!([ADDR, "0x1a"]));
+    }
+
+    #[tokio::test]
+    async fn get_code_returns_empty_bytes_for_an_account_without_code() {
+        let (url, _) = get_code_server(json!("0x")).await;
+
+        let code = test_client(url)
+            .get_code(ADDR, &BlockTag::Latest)
+            .await
+            .unwrap();
+
+        assert!(code.is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_code_rejects_a_malformed_address_without_sending_a_request() {
+        let (url, seen) = get_code_server(json!("0x")).await;
+
+        let result = test_client(url)
+            .get_code("0x1234", &BlockTag::Latest)
+            .await;
+
+        assert!(matches!(result, Err(EvmRpcError::InvalidHex(_))));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn get_code_rejects_malformed_provider_results() {
+        for bad in [
+            json!("6080"),
+            json!("0x608"),
+            json!("0xzz"),
+            json!(null),
+            json!(1234),
+            json!(["0x6080"]),
+        ] {
+            let (url, _) = get_code_server(bad.clone()).await;
+
+            let result = test_client(url).get_code(ADDR, &BlockTag::Latest).await;
+
+            assert!(
+                matches!(result, Err(EvmRpcError::InvalidHex(_))),
+                "{bad}: {result:?}"
+            );
         }
     }
 }

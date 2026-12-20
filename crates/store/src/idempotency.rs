@@ -112,7 +112,16 @@ impl Store {
 
     /// Delete expired idempotency keys; called by the hourly maintenance loop.
     pub async fn purge_expired_idempotency_keys(&self) -> Result<u64, StoreError> {
-        let res = sqlx::query("DELETE FROM idempotency_keys WHERE expires_at <= now()")
+        self.purge_expired_idempotency_keys_older_than(chrono::Duration::zero()).await
+    }
+
+    /// Delete idempotency keys whose `expires_at` is at least `grace` in the past.
+    pub async fn purge_expired_idempotency_keys_older_than(
+        &self,
+        grace: chrono::Duration,
+    ) -> Result<u64, StoreError> {
+        let res = sqlx::query("DELETE FROM idempotency_keys WHERE expires_at <= now() - $1")
+            .bind(grace)
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
