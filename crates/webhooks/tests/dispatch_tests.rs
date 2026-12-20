@@ -1,16 +1,17 @@
 //! `WebhookSender::dispatch` against a local sink: retry classification and the diagnostic
 //! fields written to the delivery log. Requires Postgres via `DATABASE_URL` (skipped otherwise).
 
+use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::Router;
 use octo_resilience::RetryPolicy;
 use octo_store::{NewWallet, Store, WebhookDelivery};
-use octo_webhooks::{Event, WebhookSender, RESPONSE_SNIPPET_MAX_BYTES};
+use octo_webhooks::{sign, Event, WebhookSender, RESPONSE_SNIPPET_MAX_BYTES};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -46,16 +47,21 @@ struct Harness {
 
 /// Spin up a sink with `script`, a wallet, and an endpoint pointing at the sink.
 async fn harness(script: Vec<(StatusCode, String)>) -> Option<Harness> {
-    let url = database_url()?;
-    std::env::set_var("OCTO_ALLOW_LOCAL_WEBHOOKS", "1");
-    let store = Store::connect(&url).await.expect("connect");
-    store.migrate().await.expect("migrate");
-
     let hits = Arc::new(AtomicU32::new(0));
     let app = Router::new().route("/hook", post(sink)).with_state(Sink {
         hits: hits.clone(),
         script: Arc::new(script),
     });
+    serve_and_register(app, hits).await
+}
+
+/// Serve `app` on a local port, then create a wallet and an endpoint pointing at it.
+async fn serve_and_register(app: Router, hits: Arc<AtomicU32>) -> Option<Harness> {
+    let url = database_url()?;
+    std::env::set_var("OCTO_ALLOW_LOCAL_WEBHOOKS", "1");
+    let store = Store::connect(&url).await.expect("connect");
+    store.migrate().await.expect("migrate");
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -416,4 +422,54 @@ async fn a_queued_retry_is_not_sent_once_the_endpoint_is_deleted() {
     // The historical row is kept, not removed by the deletion.
     let d = only_delivery(&h).await;
     assert_eq!(d.status, "failed");
+}
+
+/// Every attempt's `(signature header, raw body bytes)` as the sink received them.
+type Attempts = Vec<(Option<String>, Vec<u8>)>;
+
+#[derive(Clone, Default)]
+struct Capture {
+    seen: Arc<Mutex<Attempts>>,
+}
+
+/// Records each attempt; fails the first two so the sender retries, then accepts.
+async fn capture_hit(State(c): State<Capture>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    let signature = headers
+        .get(sign::SIGNATURE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let mut seen = c.seen.lock().unwrap();
+    seen.push((signature, body.to_vec()));
+    if seen.len() < 3 {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    }
+}
+
+#[tokio::test]
+async fn every_retry_resends_the_exact_bytes_that_were_signed() {
+    let capture = Capture::default();
+    let app = Router::new()
+        .route("/hook", post(capture_hit))
+        .with_state(capture.clone());
+    let Some(h) = serve_and_register(app, Arc::new(AtomicU32::new(0))).await else {
+        eprintln!("SKIPPED: set DATABASE_URL");
+        return;
+    };
+    assert_eq!(h.sender.dispatch(h.wallet_id, &event()).await, 1);
+
+    let seen = capture.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "two retries before the accepted attempt");
+    let first_body = &seen[0].1;
+    for (signature, body) in &seen {
+        assert_eq!(body, first_body, "each retry must resend identical bytes");
+        let signature = signature.as_deref().expect("signature header is sent");
+        assert!(
+            sign::verify(b"dispatch-secret", body, signature),
+            "signature must verify over the bytes actually transmitted"
+        );
+    }
+    let json: serde_json::Value = serde_json::from_slice(first_body).unwrap();
+    assert_eq!(json["event"], "deposit.created");
 }

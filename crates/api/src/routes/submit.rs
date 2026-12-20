@@ -87,6 +87,18 @@ pub async fn relay_signed_transaction(
 ) -> ApiResult<RelayOutcome> {
     // Pure validation: v1 envelope, ≥1 signature, source == this wallet, op allowlist.
     let payment = validate_signed_xdr(signed_xdr, &wallet.stellar_account_g)?;
+    // The signature binds the network passphrase: a tx signed for another network is rejected
+    // here, before the allowlist, the pending record, or any Horizon call.
+    octo_wallet_core::verify_signed_for_network(
+        signed_xdr,
+        &wallet.stellar_account_g,
+        state.network(),
+    )
+    .map_err(|_| {
+        ApiError::BadRequest(
+            "transaction is not signed for this Stellar network or by this wallet".into(),
+        )
+    })?;
 
     // Withdrawal allowlist: if the wallet has opted in, a Payment/PathPayment destination must be
     // pre-approved. Checked BEFORE anything touches Horizon, so a blocked send never reaches the

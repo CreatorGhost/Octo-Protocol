@@ -11,6 +11,13 @@
 //!   After the cool-down the circuit moves to **half-open**: exactly one probe call is attempted
 //!   (concurrent callers still see `Open`); success closes it, failure re-opens it.
 //!
+//! - [`execute`] / [`execute_cancellable`]: run an upstream call through the breaker and the
+//!   retry policy. Dropping the returned future cancels it (the in-flight upstream future and
+//!   any pending backoff sleep are dropped with it), and the cancellable variant additionally
+//!   watches a `CancellationToken`, so a caller that gives up stops retries **promptly**: the
+//!   in-flight upstream call is abandoned, the rest of the backoff delay is skipped, and the
+//!   abandoned attempt is not recorded as a breaker failure.
+//!
 //! # Submit asymmetry — why submit_transaction is never retried
 //!
 //! Horizon's `POST /transactions` is **not idempotent** from the client's perspective:
@@ -39,6 +46,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 // ---------------------------------------------------------------------------
@@ -304,18 +312,55 @@ impl Retriable for () {
 /// - `Ok(T)` — the call succeeded.
 /// - `Err(ResilienceError::Circuit)` — the circuit was open (no network call made).
 /// - `Err(ResilienceError::Exhausted(e))` — all attempts failed; `e` is the last error.
+///
+/// Cancelling means dropping the returned future: the in-flight upstream call and any pending
+/// backoff sleep are dropped with it. Callers that prefer an explicit stop signal (shutdown
+/// tokens, request deadlines) should use [`execute_cancellable`] instead.
 // NOTE: no `F` type parameter here — the closure is taken as `impl FnMut() -> Fut`, so a
 // declared-but-unused `F` would be uninferable and every call site would fail with E0282.
 pub async fn execute<Fut, T, E>(
     circuit: &CircuitBreaker,
     policy: &RetryPolicy,
     kind: CallKind,
+    f: impl FnMut() -> Fut,
+) -> Result<T, ResilienceError<E>>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Debug + Retriable,
+{
+    execute_cancellable(circuit, policy, kind, CancellationToken::new(), f).await
+}
+
+/// Like [`execute`], but stops retrying **promptly** when `stop` is cancelled.
+///
+/// Cancellation is observed at every point the executor would otherwise keep working, so
+/// nothing continues after the caller gives up:
+///
+/// - checked before the first attempt: an already-cancelled call never reaches the breaker or
+///   the upstream (`Err(ResilienceError::Cancelled)` without side effects);
+/// - raced against every upstream call: the moment the token fires, the in-flight upstream
+///   future is dropped, releasing the request instead of letting it finish in the background;
+/// - raced against each backoff sleep: the remainder of the delay is skipped, no further
+///   attempt is made.
+///
+/// An attempt abandoned this way is **not** recorded as a circuit-breaker failure: giving up is
+/// the caller's decision, not evidence that Horizon is unhealthy. Successful and exhausted
+/// outcomes, the submit asymmetry and the error mapping are identical to [`execute`].
+pub async fn execute_cancellable<Fut, T, E>(
+    circuit: &CircuitBreaker,
+    policy: &RetryPolicy,
+    kind: CallKind,
+    stop: CancellationToken,
     mut f: impl FnMut() -> Fut,
 ) -> Result<T, ResilienceError<E>>
 where
     Fut: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Debug + Retriable,
 {
+    // An already-cancelled call is refused before it can touch the breaker or the upstream.
+    if stop.is_cancelled() {
+        return Err(ResilienceError::Cancelled);
+    }
     circuit.check().map_err(|_| ResilienceError::Circuit)?;
 
     let max_attempts = if kind == CallKind::Submit {
@@ -326,7 +371,14 @@ where
 
     let mut last_err: Option<E> = None;
     for attempt in 0..max_attempts {
-        match f().await {
+        // `biased` polls the cancellation arm first, so a token that fires wins even when an
+        // upstream result became ready on the same poll.
+        let outcome = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(ResilienceError::Cancelled),
+            out = f() => out,
+        };
+        match outcome {
             Ok(val) => {
                 circuit.on_success();
                 return Ok(val);
@@ -346,7 +398,11 @@ where
                 last_err = Some(e);
                 if attempt + 1 < max_attempts {
                     let delay = policy.delay_for(attempt);
-                    sleep(delay).await;
+                    tokio::select! {
+                        biased;
+                        _ = stop.cancelled() => return Err(ResilienceError::Cancelled),
+                        _ = sleep(delay) => {}
+                    }
                 }
             }
         }
@@ -354,11 +410,14 @@ where
     Err(ResilienceError::Exhausted(last_err.unwrap()))
 }
 
-/// Errors returned by [`execute`].
+/// Errors returned by [`execute`] and [`execute_cancellable`].
 #[derive(Debug)]
 pub enum ResilienceError<E> {
     /// The circuit breaker was open — the call was not attempted.
     Circuit,
+    /// The caller cancelled the operation; retries stopped promptly and no further upstream call
+    /// was made. Only [`execute_cancellable`] returns this variant.
+    Cancelled,
     /// All retry attempts were exhausted; this is the last observed error.
     Exhausted(E),
 }
@@ -367,6 +426,7 @@ impl<E: std::fmt::Display> std::fmt::Display for ResilienceError<E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Circuit => write!(f, "circuit breaker open"),
+            Self::Cancelled => write!(f, "operation cancelled by caller"),
             Self::Exhausted(e) => write!(f, "all attempts exhausted: {e}"),
         }
     }
@@ -682,6 +742,271 @@ mod tests {
         })
         .await;
         assert_eq!(result.unwrap(), 42);
+        assert!(cb.is_closed());
+    }
+
+    // --- execute / execute_cancellable: prompt cancellation (#814) ----------
+
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll};
+
+    /// An upstream future that never resolves and flags its own drop, so tests can prove the
+    /// executor abandons the in-flight call instead of letting it finish in the background.
+    struct HangingUpstream {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for HangingUpstream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl std::future::Future for HangingUpstream {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_the_execute_future_cancels_the_in_flight_upstream_call() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_for_closure = dropped.clone();
+        let cb = CircuitBreaker::new(1, Duration::from_secs(60));
+        let policy = RetryPolicy {
+            max_attempts: 5,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..Default::default()
+        };
+        let attempts = execute(&cb, &policy, CallKind::ReadOnly, move || {
+            let dropped = dropped_for_closure.clone();
+            async move {
+                HangingUpstream { dropped }.await;
+                Err::<(), _>("hangs until the caller gives up")
+            }
+        });
+        let outcome = tokio::time::timeout(Duration::from_millis(50), attempts).await;
+        assert!(
+            outcome.is_err(),
+            "the hang must be bounded by the caller's deadline"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "dropping the executor future must drop the upstream future"
+        );
+        assert!(
+            cb.is_closed(),
+            "no breaker failure is recorded for a dropped call"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_between_attempts_skips_the_rest_of_the_backoff_sleep() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let cb = CircuitBreaker::new(100, Duration::from_secs(60));
+        // A delay that would stall this test for minutes if cancellation were ignored.
+        let policy = RetryPolicy {
+            max_attempts: 5,
+            base_delay_ms: 60_000,
+            max_delay_ms: 60_000,
+            jitter_factor: 0.0,
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let calls_for_closure = calls.clone();
+        let started = Instant::now();
+        let result: Result<(), _> = execute_cancellable(
+            &cb,
+            &policy,
+            CallKind::ReadOnly,
+            token,
+            move || {
+                let calls = calls_for_closure.clone();
+                let cancel = cancel.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // The caller gives up as soon as this attempt reports failure.
+                        cancel.cancel();
+                    }
+                    Err("transient")
+                }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ResilienceError::Cancelled)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no retry after cancellation"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the pending backoff sleep must be abandoned, not waited out"
+        );
+        assert!(
+            cb.is_closed(),
+            "one recorded failure stays below the threshold"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_mid_call_drops_the_in_flight_upstream_call() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        // Threshold 1: recording a failure for the abandoned attempt would open the breaker.
+        let cb = CircuitBreaker::new(1, Duration::from_secs(60));
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel.cancel();
+        });
+        let calls_for_closure = calls.clone();
+        let dropped_for_closure = dropped.clone();
+        let result: Result<(), _> = execute_cancellable(
+            &cb,
+            &policy,
+            CallKind::ReadOnly,
+            token,
+            move || {
+                let calls = calls_for_closure.clone();
+                let dropped = dropped_for_closure.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    HangingUpstream { dropped }.await;
+                    Err("unreachable")
+                }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ResilienceError::Cancelled)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the in-flight upstream future must be dropped immediately"
+        );
+        assert!(
+            cb.is_closed(),
+            "an abandoned attempt is not a breaker failure"
+        );
+        assert_eq!(cb.check(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn an_already_cancelled_call_never_reaches_the_breaker_or_upstream() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let cb = CircuitBreaker::new(1, Duration::from_secs(60));
+        let policy = RetryPolicy::default();
+        let token = CancellationToken::new();
+        token.cancel();
+        let calls_for_closure = calls.clone();
+        let result: Result<(), _> = execute_cancellable(
+            &cb,
+            &policy,
+            CallKind::ReadOnly,
+            token,
+            move || {
+                let calls = calls_for_closure.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("never reached")
+                }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ResilienceError::Cancelled)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(cb.is_closed());
+        assert_eq!(cb.check(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_submit_attempt_is_abandoned_without_recording_a_failure() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let cb = CircuitBreaker::new(1, Duration::from_secs(60));
+        let policy = RetryPolicy {
+            max_attempts: 5,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..Default::default()
+        };
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel.cancel();
+        });
+        let calls_for_closure = calls.clone();
+        let dropped_for_closure = dropped.clone();
+        let result: Result<(), _> = execute_cancellable(
+            &cb,
+            &policy,
+            CallKind::Submit,
+            token,
+            move || {
+                let calls = calls_for_closure.clone();
+                let dropped = dropped_for_closure.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    HangingUpstream { dropped }.await;
+                    Err("submit transport error")
+                }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ResilienceError::Cancelled)));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "submit stays single-attempt even when cancelled"
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(cb.is_closed());
+    }
+
+    #[tokio::test]
+    async fn an_uncancelled_cancellable_execute_retries_then_succeeds() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let cb = CircuitBreaker::new(100, Duration::from_secs(60));
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..Default::default()
+        };
+        let calls_for_closure = calls.clone();
+        let result = execute_cancellable(
+            &cb,
+            &policy,
+            CallKind::ReadOnly,
+            CancellationToken::new(),
+            move || {
+                let calls = calls_for_closure.clone();
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        Err("transient error")
+                    } else {
+                        Ok("success")
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap(), "success");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert!(cb.is_closed());
     }
 }
