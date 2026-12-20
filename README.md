@@ -369,14 +369,8 @@ MIT — see [LICENSE](LICENSE).
 <!-- handsoff-issue-649 -->
 - #649: fix(webhooks): Tolerate a poisoned attempt-outcome mutex in the delivery retry closure
 
-<!-- handsoff-issue-753 -->
-- #753: fix(auth): Invalidate outstanding password-reset codes after password changes
-
-<!-- handsoff-issue-754 -->
-- #754: fix(auth): Make refresh-token rotation atomic under concurrent requests
-
-<!-- handsoff-issue-763 -->
-- #763: fix(apikeys): Enforce key expiry and revocation atomically at authorization time
+<!-- handsoff-issue-765 -->
+- #765: fix(auth): Revoke relevant sessions when a password reset succeeds
 
 <!-- handsoff-issue-770 -->
 - #770: fix(wallets): Make wallet ownership checks consistent across nested routes

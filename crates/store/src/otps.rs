@@ -34,15 +34,9 @@ impl Store {
 
     /// Verify an already-hashed code against the most recent OTP for `(user_id, purpose)` and
     /// consume it. Every attempt is counted atomically *before* the comparison, so concurrent
-    /// guesses can't all slip under the attempt cap. Consumption is a single conditional
-    /// transition (`consumed_at IS NULL`), so under concurrent verification of a correct code
-    /// exactly one request wins and the rest observe `InvalidOtp`. Callers should surface a
-    /// generic "invalid or expired code" either way, so guessing can't distinguish "wrong code"
-    /// from "no such code exists".
-    ///
-    /// Attempts consume the code only on a successful match; a wrong guess merely increments
-    /// `attempts` (and locks the code out once `OTP_MAX_ATTEMPTS` is reached) without consuming
-    /// it. Raw OTP values are never logged or included in errors.
+    /// guesses can't all slip under the attempt cap, and the consume is conditional, so one code
+    /// can't be redeemed twice. Callers should surface a generic "invalid or expired code" either
+    /// way, so guessing can't distinguish "wrong code" from "no such code exists".
     pub async fn verify_and_consume_otp(
         &self,
         user_id: Uuid,
@@ -75,12 +69,8 @@ impl Store {
             return Err(StoreError::InvalidOtp);
         }
 
-        // Atomic consume: only the request that flips consumed_at from NULL wins.
         let consumed = sqlx::query(
-            r#"
-            UPDATE email_otps SET consumed_at = now()
-            WHERE id = $1 AND consumed_at IS NULL AND expires_at > now()
-            "#,
+            "UPDATE email_otps SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL",
         )
         .bind(otp_id)
         .execute(&self.pool)
