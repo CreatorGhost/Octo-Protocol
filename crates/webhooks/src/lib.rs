@@ -189,6 +189,14 @@ impl WebhookSender {
             Ok(Ok(outcome)) => ("delivered", outcome),
             Ok(Err(ResilienceError::Exhausted(outcome))) => ("failed", outcome),
             Ok(Err(ResilienceError::Circuit)) => ("failed", take_last(&last)),
+            Ok(Err(ResilienceError::Cancelled)) => {
+                tracing::warn!(
+                    endpoint_id = %ep.id,
+                    url = %redact_url(&ep.url),
+                    "webhook delivery cancelled by caller"
+                );
+                ("failed", take_last(&last))
+            }
             Err(_) => {
                 tracing::warn!(
                     endpoint_id = %ep.id,
