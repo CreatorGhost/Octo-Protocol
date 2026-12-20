@@ -71,6 +71,33 @@ pub struct AddressListParams {
     pub customer_ref: Option<String>,
 }
 
+/// Hard cap on references per bulk lookup: bounds the query size and the response.
+pub const MAX_LOOKUP_REFERENCES: usize = 100;
+
+/// Request body for `POST /v1/wallets/{id}/addresses/lookup`.
+#[derive(Debug, Default, Deserialize)]
+pub struct LookupAddressesRequest {
+    #[serde(default)]
+    pub customer_refs: Vec<String>,
+}
+
+/// Result for one requested reference.
+#[derive(Debug, Serialize)]
+pub struct AddressLookupResult {
+    /// The reference as requested (trimmed), so results can be matched to inputs.
+    pub customer_ref: String,
+    /// `true` when this wallet has an address carrying the reference.
+    pub found: bool,
+    /// The address, or `null` when `found` is `false`.
+    pub address: Option<AddressView>,
+}
+
+/// One result per requested reference, in request order.
+#[derive(Debug, Serialize)]
+pub struct AddressLookupResponse {
+    pub data: Vec<AddressLookupResult>,
+}
+
 /// An address in both deposit forms.
 #[derive(Debug, Serialize)]
 pub struct AddressView {
@@ -293,6 +320,103 @@ pub async fn create_addresses_batch(
         .collect();
     let (status, json) = Envelope::created(BatchAddressResponse { data });
     Ok((status, json))
+}
+
+/// `POST /v1/wallets/{id}/addresses/lookup` — look up up to [`MAX_LOOKUP_REFERENCES`] deposit
+/// addresses by `customer_ref` in one request.
+///
+/// Read-only (any credential that can list addresses may call it; it is a `POST` only so the
+/// references travel in the body, not the URL). Each reference follows the single
+/// `?customer_ref=` lookup: exact match, scoped to this wallet, trimmed and validated the same
+/// way, and an unknown reference is reported as `found: false` rather than failing the batch.
+/// A malformed reference, an empty list, or too many references fails the whole request with
+/// `400` before anything is queried. Repeated references are allowed and answered each time.
+pub async fn lookup_addresses(
+    State(state): State<AppState>,
+    Path(wallet_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<Envelope<AddressLookupResponse>>> {
+    authorize_wallet(&headers, &state, wallet_id).await?;
+    let req: LookupAddressesRequest = parse_optional(&body)?;
+    if req.customer_refs.is_empty() {
+        return Err(ApiError::BadRequest(
+            "customer_refs must contain at least one entry".into(),
+        ));
+    }
+    if req.customer_refs.len() > MAX_LOOKUP_REFERENCES {
+        return Err(ApiError::BadRequest(format!(
+            "at most {MAX_LOOKUP_REFERENCES} customer_refs may be looked up per request"
+        )));
+    }
+
+    // Validate everything up front so one bad entry fails the request before any query runs.
+    let mut refs = Vec::with_capacity(req.customer_refs.len());
+    for (i, raw) in req.customer_refs.iter().enumerate() {
+        let field = format!("customer_refs[{i}]");
+        let cleaned = clean_optional(&field, Some(raw), CUSTOMER_REF_MAX)?
+            .ok_or_else(|| ApiError::BadRequest(format!("{field} must not be empty")))?;
+        refs.push(cleaned);
+    }
+
+    let wallet = state.store().get_wallet(wallet_id).await?;
+    let base = wallet.stellar_account_g.clone();
+
+    let mut distinct = refs.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let rows = state
+        .store()
+        .addresses_by_customer_refs(wallet_id, &distinct)
+        .await?;
+
+    let ids: Vec<Uuid> = rows.iter().map(|a| a.id).collect();
+    let totals: std::collections::HashMap<Uuid, i64> = state
+        .store()
+        .sum_deposits_for_addresses(&ids)
+        .await
+        .map_err(|_| ApiError::Internal)?
+        .into_iter()
+        .collect();
+
+    let by_ref: std::collections::HashMap<String, AddressView> = rows
+        .into_iter()
+        .filter_map(|a| {
+            let customer_ref = a.customer_ref.clone()?;
+            let view = AddressView {
+                id: a.id,
+                customer_ref: a.customer_ref,
+                muxed_address: a.muxed_address,
+                base_address: base.clone(),
+                memo_id: a.muxed_id,
+                metadata: a.metadata,
+                received_stroops: totals.get(&a.id).copied().unwrap_or(0),
+            };
+            Some((customer_ref, view))
+        })
+        .collect();
+
+    let data = refs
+        .into_iter()
+        .map(|customer_ref| {
+            let address = by_ref.get(&customer_ref).map(|v| AddressView {
+                id: v.id,
+                customer_ref: v.customer_ref.clone(),
+                muxed_address: v.muxed_address.clone(),
+                base_address: v.base_address.clone(),
+                memo_id: v.memo_id,
+                metadata: v.metadata.clone(),
+                received_stroops: v.received_stroops,
+            });
+            AddressLookupResult {
+                found: address.is_some(),
+                customer_ref,
+                address,
+            }
+        })
+        .collect();
+
+    Ok(Envelope::ok(AddressLookupResponse { data }))
 }
 
 /// `GET /v1/wallets/{id}/addresses` — paginated list, or exact `customer_ref` lookup.

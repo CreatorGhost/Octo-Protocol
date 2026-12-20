@@ -42,6 +42,10 @@ existing chain unverifiable.
 for one user append in a single linear order (different users never contend). A partial unique
 index on `(user_id, seq)` backstops the lock.
 
+`verify-audit-chain` reads each chain in one `REPEATABLE READ` snapshot and does not take the
+lock. Each append commits its row and head together, so the snapshot sees either the whole append
+or none of it. An in-flight append is therefore never reported as a gap or a head mismatch.
+
 **Writer refuses to launder tampering.** If a user's head is missing while chained rows exist,
 or its MAC is wrong, `record_audit` returns `AuditChainCorrupt` instead of appending (it would
 otherwise sign a fresh head over the damage). Recording is best-effort, so this shows up as a

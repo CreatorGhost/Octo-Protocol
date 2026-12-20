@@ -160,20 +160,10 @@ pub fn extract_otp(html: &str) -> Option<String> {
     code.bytes().all(|b| b.is_ascii_digit()).then(|| code.to_string())
 }
 
-/// Escape untrusted text for interpolation into HTML (emails are only loosely validated).
-fn escape_html(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
 /// Sent to the OLD address after an email change, so a hijacked change is noticed.
 pub fn email_changed_email(new_email: &str) -> Body {
     let raw = text_clean(new_email);
-    let new_email = escape_html(new_email);
+    let new_email = html_escape(new_email);
     let html = shell(
         &format!(
             "<p style=\"margin:0 0 4px;font-size:18px;font-weight:700;color:#111;\">Your login email was changed</p>\
@@ -451,8 +441,16 @@ mod tests {
         assert!(!b.html.contains("<script>"), "raw <script> must not appear in HTML");
         assert!(b.html.contains("&lt;script&gt;"), "address must be HTML-escaped");
         // Plain-text part: no HTML escaping, but control chars stripped
-        assert!(b.text.contains("<script>alert(1)</script>@example.com") || b.text.contains("<script>"),
-            "text part should contain the raw address (no HTML escaping)");
+        assert!(b.text.contains(hostile_addr), "text part should contain the raw address");
+    }
+
+    #[test]
+    fn email_changed_escapes_all_special_chars_like_html_escape() {
+        let addr = "a&b<c>d\"e'f@example.com";
+        let b = email_changed_email(addr);
+        assert!(b.html.contains(&html_escape(addr)), "address must use the shared html_escape");
+        assert!(!b.html.contains("a&b<c>"), "raw address must not appear in HTML");
+        assert!(b.text.contains(addr), "text part must keep the raw address");
     }
 
     #[test]
