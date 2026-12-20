@@ -54,7 +54,16 @@ impl Store {
     /// unbounded table growth. Safe to skip — expired tokens are rejected by `verify_token()`
     /// regardless of the deny-list.
     pub async fn purge_expired_tokens(&self) -> Result<u64, StoreError> {
-        let result = sqlx::query("DELETE FROM token_denylist WHERE expires_at < now()")
+        self.purge_expired_tokens_older_than(chrono::Duration::zero()).await
+    }
+
+    /// Delete deny-list entries whose `expires_at` is more than `grace` in the past.
+    pub async fn purge_expired_tokens_older_than(
+        &self,
+        grace: chrono::Duration,
+    ) -> Result<u64, StoreError> {
+        let result = sqlx::query("DELETE FROM token_denylist WHERE expires_at < now() - $1")
+            .bind(grace)
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())

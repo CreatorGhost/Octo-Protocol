@@ -101,6 +101,69 @@ mod tests {
     use super::targets_host;
 
     #[test]
+    fn health_window_defaults_and_bounds() {
+        assert_eq!(health_window(None).unwrap(), 100);
+        assert_eq!(health_window(Some(1)).unwrap(), 1);
+        assert_eq!(health_window(Some(500)).unwrap(), 500);
+        for bad in [0, -1, 501, i64::MAX, i64::MIN] {
+            assert!(
+                matches!(health_window(Some(bad)), Err(ApiError::BadRequest(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    fn endpoint() -> octo_store::WebhookEndpoint {
+        octo_store::WebhookEndpoint {
+            id: Uuid::nil(),
+            wallet_id: Uuid::nil(),
+            url: "https://customer.example/secret-path?token=do-not-leak".into(),
+            secret: "whsec-do-not-leak".into(),
+            active: false,
+            created_at: chrono::Utc::now(),
+            deleted_at: None,
+            consecutive_dead_deliveries: 3,
+            auto_disabled_at: Some(chrono::Utc::now()),
+        }
+    }
+
+    #[test]
+    fn health_view_carries_counts_and_endpoint_state_only() {
+        let summary = octo_store::WebhookEndpointHealthSummary {
+            sampled: 10,
+            delivered: 6,
+            failed: 2,
+            dead: 1,
+            pending: 1,
+            ..Default::default()
+        };
+
+        let view = health_view(&endpoint(), 100, summary);
+        let json = serde_json::to_value(&view).unwrap();
+
+        assert_eq!(json["window_limit"], 100);
+        assert_eq!(json["sampled"], 10);
+        assert_eq!(json["counts"]["delivered"], 6);
+        assert_eq!(json["counts"]["failed"], 2);
+        assert_eq!(json["counts"]["dead"], 1);
+        assert_eq!(json["counts"]["pending"], 1);
+        assert_eq!(json["active"], false);
+        assert_eq!(json["consecutive_dead_deliveries"], 3);
+        assert!(json["last_successful_delivery_at"].is_null());
+    }
+
+    #[test]
+    fn health_view_never_exposes_the_url_secret_or_payload() {
+        let view = health_view(&endpoint(), 50, Default::default());
+
+        let rendered = serde_json::to_string(&view).unwrap();
+
+        for forbidden in ["do-not-leak", "whsec", "customer.example", "payload", "secret", "url"] {
+            assert!(!rendered.contains(forbidden), "{forbidden} leaked: {rendered}");
+        }
+    }
+
+    #[test]
     fn webhook_host_guard_rejects_only_the_configured_host() {
         assert!(targets_host("https://API.octo.dev:8443/hooks", "api.octo.dev"));
         assert!(!targets_host("https://customer.example/hooks", "api.octo.dev"));
@@ -365,6 +428,99 @@ pub async fn list_webhooks(
         .collect();
 
     Ok(Envelope::ok(views))
+}
+
+/// Default and maximum number of recent deliveries a health summary looks at.
+const HEALTH_DEFAULT_WINDOW: i64 = 100;
+const HEALTH_MAX_WINDOW: i64 = 500;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HealthQuery {
+    /// How many of the newest deliveries to summarize (default 100, max 500).
+    pub limit: Option<i64>,
+}
+
+/// Delivery counts by status over the summarized window.
+#[derive(Debug, Serialize)]
+pub struct HealthCountsView {
+    pub delivered: i64,
+    pub failed: i64,
+    pub dead: i64,
+    pub pending: i64,
+}
+
+/// Health summary for one endpoint: aggregate counts and recent-success metadata only — no
+/// payloads, response bodies or URLs.
+#[derive(Debug, Serialize)]
+pub struct WebhookHealthView {
+    pub endpoint_id: Uuid,
+    pub active: bool,
+    pub auto_disabled_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub consecutive_dead_deliveries: i32,
+    /// The most deliveries considered (the validated `?limit=`).
+    pub window_limit: i64,
+    /// How many deliveries were actually considered (≤ `window_limit`).
+    pub sampled: i64,
+    pub counts: HealthCountsView,
+    pub last_delivery_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Latest successful delivery within the window; `null` if none succeeded in it.
+    pub last_successful_delivery_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Validate `?limit=` for a health summary; the window is what keeps the query bounded.
+fn health_window(limit: Option<i64>) -> ApiResult<i64> {
+    let limit = limit.unwrap_or(HEALTH_DEFAULT_WINDOW);
+    if !(1..=HEALTH_MAX_WINDOW).contains(&limit) {
+        return Err(ApiError::BadRequest(format!(
+            "limit must be between 1 and {HEALTH_MAX_WINDOW}"
+        )));
+    }
+    Ok(limit)
+}
+
+fn health_view(
+    endpoint: &octo_store::WebhookEndpoint,
+    window_limit: i64,
+    summary: octo_store::WebhookEndpointHealthSummary,
+) -> WebhookHealthView {
+    WebhookHealthView {
+        endpoint_id: endpoint.id,
+        active: endpoint.active,
+        auto_disabled_at: endpoint.auto_disabled_at,
+        consecutive_dead_deliveries: endpoint.consecutive_dead_deliveries,
+        window_limit,
+        sampled: summary.sampled,
+        counts: HealthCountsView {
+            delivered: summary.delivered,
+            failed: summary.failed,
+            dead: summary.dead,
+            pending: summary.pending,
+        },
+        last_delivery_at: summary.last_delivery_at,
+        last_successful_delivery_at: summary.last_successful_delivery_at,
+    }
+}
+
+/// `GET /v1/wallets/:id/webhooks/:endpoint_id/health` — a bounded delivery-health summary:
+/// counts by status and the last successful delivery over the newest `?limit=` deliveries
+/// (default 100, max 500). Never includes delivery payloads.
+pub async fn endpoint_health(
+    State(state): State<AppState>,
+    Path((wallet_id, endpoint_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    Query(q): Query<HealthQuery>,
+) -> ApiResult<Json<Envelope<WebhookHealthView>>> {
+    authorize_wallet(&headers, &state, wallet_id).await?;
+    let window = health_window(q.limit)?;
+
+    // 404 for a missing, soft-deleted or other-wallet endpoint, so existence is not leaked.
+    let endpoint = owned_endpoint(&state, wallet_id, endpoint_id).await?;
+    let summary = state
+        .store()
+        .webhook_endpoint_health_summary(endpoint_id, window)
+        .await?;
+
+    Ok(Envelope::ok(health_view(&endpoint, window, summary)))
 }
 
 /// `GET /v1/wallets/:id/webhooks/:endpoint_id/deliveries` — an endpoint's delivery history,
