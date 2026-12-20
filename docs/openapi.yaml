@@ -106,6 +106,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListAddressesResponse'
+  /v1/wallets/{id}/submissions/{hash}:
+    get:
+      summary: Get the status of a submitted transaction
+      description: >
+        Status of a transaction this wallet relayed via `submit-signed` or `withdraw/confirm`,
+        looked up by its transaction hash. Read-authorized (login owner or read-scoped API key).
+        `pending` means the outcome is not yet known and the transaction may still land. A hash
+        that this wallet never submitted, including one belonging to another wallet, is 404.
+      operationId: getSubmissionStatus
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: hash
+          in: path
+          required: true
+          description: 64-character hexadecimal transaction hash (case-insensitive).
+          schema:
+            type: string
+            pattern: '^[0-9a-fA-F]{64}$'
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmissionStatusResponse'
+        "400":
+          description: The hash is not 64 hexadecimal characters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        "404":
+          description: Unknown wallet, or no submission with this hash for this wallet.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /v1/wallets/{id}/withdraw:
     post:
       summary: Withdraw funds
@@ -684,19 +726,12 @@ paths:
       summary: Get a signed Cloudinary upload signature
       description: >
         Returns a short-lived signature the client uses to upload media directly to Cloudinary.
-        The response never contains the API secret. If the server has no Cloudinary settings
-        configured, this endpoint answers 503 (`service_unavailable`) — the request itself was
-        valid, so it is not a client error.
+        The signed params are exactly `folder` (server-pinned) and `timestamp`; the client must
+        send no other upload params. Caller-supplied params are not accepted. The response never
+        contains the API secret. If the server has no Cloudinary settings configured, this
+        endpoint answers 503 (`service_unavailable`) — the request itself was valid, so it is not
+        a client error.
       operationId: uploadSignature
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                folder:
-                  type: string
       responses:
         "200":
           description: OK
@@ -894,6 +929,48 @@ components:
                 type: string
               memo_id:
                 type: integer
+    SubmissionStatusResponse:
+      type: object
+      required:
+        - statusCode
+        - message
+        - data
+      properties:
+        statusCode:
+          type: integer
+        message:
+          type: string
+        data:
+          type: object
+          required:
+            - stellar_tx_hash
+            - status
+            - asset_code
+            - amount_stroops
+            - submitted_at
+          properties:
+            stellar_tx_hash:
+              type: string
+              description: Lowercase hex transaction hash.
+            status:
+              type: string
+              enum: [pending, confirmed, failed]
+            ledger:
+              type: integer
+              nullable: true
+            asset_code:
+              type: string
+            asset_issuer:
+              type: string
+              nullable: true
+            amount_stroops:
+              type: integer
+            destination_account:
+              type: string
+              nullable: true
+            submitted_at:
+              type: string
+              format: date-time
     WithdrawResponse:
       type: object
       required:
