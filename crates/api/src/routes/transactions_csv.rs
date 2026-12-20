@@ -173,13 +173,18 @@ fn write_row(out: &mut String, tx: &Transaction) {
 
 /// Neutralise formula injection, then quote if the value needs it.
 ///
-/// A text cell starting with `=`, `+`, `-`, `@` (or tab / carriage return, which some
-/// spreadsheets strip before evaluating) is prefixed with `'` so it is shown as text and never
-/// executed. Only free-text columns go through here; numeric columns are written as numbers.
+/// A text cell whose first non-whitespace, non-control character is `=`, `+`, `-` or `@` (or
+/// that starts with tab / carriage return, which some spreadsheets strip before evaluating) is
+/// prefixed with `'` so it is shown as text and never executed. Only free-text columns go
+/// through here; numeric columns are written as numbers.
 pub(crate) fn text_cell(value: &str) -> String {
-    let neutralised = match value.chars().next() {
-        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{value}"),
-        _ => value.to_string(),
+    let visible = value.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let starts_with_formula = matches!(visible.chars().next(), Some('=' | '+' | '-' | '@'));
+    let starts_with_control = matches!(value.chars().next(), Some('\t' | '\r'));
+    let neutralised = if starts_with_formula || starts_with_control {
+        format!("'{value}")
+    } else {
+        value.to_string()
     };
     if neutralised.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", neutralised.replace('"', "\"\""))
@@ -195,6 +200,15 @@ mod tests {
     #[test]
     fn formula_prefixes_are_escaped() {
         for raw in ["=HYPERLINK(\"x\")", "+1+1", "-2+3", "@SUM(A1)", "\tcmd", "\rcmd"] {
+            let cell = text_cell(raw);
+            let unquoted = cell.trim_start_matches('"');
+            assert!(unquoted.starts_with('\''), "{raw:?} was not neutralised: {cell}");
+        }
+    }
+
+    #[test]
+    fn formula_prefixes_after_leading_control_whitespace_are_escaped() {
+        for raw in [" =cmd", "  +1", "\u{1}=cmd", " \t-2+3", "\n@SUM(A1)", "\u{0}\u{7}@x"] {
             let cell = text_cell(raw);
             let unquoted = cell.trim_start_matches('"');
             assert!(unquoted.starts_with('\''), "{raw:?} was not neutralised: {cell}");
@@ -221,6 +235,8 @@ mod tests {
     fn plain_values_pass_through() {
         assert_eq!(text_cell("USDC"), "USDC");
         assert_eq!(text_cell(""), "");
+        assert_eq!(text_cell("  USDC"), "  USDC");
+        assert_eq!(text_cell("   "), "   ");
     }
 
     #[test]
